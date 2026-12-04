@@ -43,7 +43,8 @@ Pop-Location
 Write-Host "Source pushed."
 
 # 3. release + exe
-$notes = Get-Content (Join-Path $PSScriptRoot "RELEASE_NOTES.md") -Raw -Encoding UTF8
+# plain .NET read: Get-Content attaches PSPath/PSDrive… that ConvertTo-Json would send too
+[string]$notes = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "RELEASE_NOTES.md"), [System.Text.Encoding]::UTF8)
 # Windows PowerShell 5 sends text bodies in the wrong encoding: send JSON as UTF-8 bytes
 # (built inline: a function returning byte[] gets unrolled into a list of numbers)
 $utf8 = New-Object System.Text.UTF8Encoding($false)
