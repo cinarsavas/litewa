@@ -1,0 +1,6 @@
+Emoji image packs bundled with LiteWA (re-encoded to 64-80 px WebP):
+- emoji-noto.bin : Google Noto Color Emoji, Apache License 2.0 (via emoji-datasource-google, MIT)
+- emoji3d.bin    : Microsoft Fluent Emoji 3D, MIT (via @lobehub/fluent-emoji-3d)
+- emoji-flat.bin : Microsoft Fluent Emoji Flat, MIT (via @lobehub/fluent-emoji-flat)
+- emoji-open.bin : OpenMoji (openmoji.org), CC BY-SA 4.0
+- Twemoji        : (twemoji-assets crate) CC-BY 4.0, Twitter, Inc. and other contributors
