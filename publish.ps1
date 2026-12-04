@@ -43,16 +43,16 @@ Pop-Location
 Write-Host "Source pushed."
 
 # 3. release + exe
-$notes = Get-Content (Join-Path $PSScriptRoot "RELEASE_NOTES.md") -Raw
+$notes = Get-Content (Join-Path $PSScriptRoot "RELEASE_NOTES.md") -Raw -Encoding UTF8
+# Windows PowerShell 5 sends text bodies in the wrong encoding: send JSON as UTF-8 bytes
+function Json($o) { [System.Text.Encoding]::UTF8.GetBytes(($o | ConvertTo-Json)) }
 try {
     $rel = Invoke-RestMethod -Headers $H -Uri "https://api.github.com/repos/$User/$Repo/releases/tags/$Version"
     # already released: bring the notes up to date
-    $body = @{ name = "LiteWA $Version"; body = $notes } | ConvertTo-Json
-    $rel = Invoke-RestMethod -Method Patch -Headers $H -Uri $rel.url -Body $body
+    $rel = Invoke-RestMethod -Method Patch -Headers $H -Uri $rel.url -ContentType "application/json; charset=utf-8" -Body (Json @{ name = "LiteWA $Version"; body = $notes })
     Write-Host "Release $Version exists: notes updated, LiteWA.exe replaced."
 } catch {
-    $body = @{ tag_name = $Version; name = "LiteWA $Version"; body = $notes } | ConvertTo-Json
-    $rel = Invoke-RestMethod -Method Post -Headers $H -Uri "https://api.github.com/repos/$User/$Repo/releases" -Body $body
+    $rel = Invoke-RestMethod -Method Post -Headers $H -Uri "https://api.github.com/repos/$User/$Repo/releases" -ContentType "application/json; charset=utf-8" -Body (Json @{ tag_name = $Version; name = "LiteWA $Version"; body = $notes })
 }
 foreach ($a in $rel.assets) { if ($a.name -eq "LiteWA.exe") { Invoke-RestMethod -Method Delete -Headers $H -Uri $a.url | Out-Null } }
 $up = ($rel.upload_url -replace "\{.*\}", "") + "?name=LiteWA.exe"
