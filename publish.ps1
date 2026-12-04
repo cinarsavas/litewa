@@ -65,7 +65,11 @@ try {
 foreach ($a in $rel.assets) { if ($a.name -eq "LiteWA.exe") { Invoke-RestMethod -Method Delete -Headers $H -Uri $a.url | Out-Null } }
 $up = ($rel.upload_url -replace "\{.*\}", "") + "?name=LiteWA.exe"
 Write-Host "Uploading LiteWA.exe (about 95 MB)..."
-Invoke-RestMethod -Method Post -Headers $H -ContentType "application/octet-stream" -Uri $up -InFile $Exe | Out-Null
+# upload a copy: LiteWA.exe may be running (Windows then keeps it locked)
+$Copy = Join-Path $env:TEMP "LiteWA-upload.exe"
+Copy-Item -LiteralPath $Exe -Destination $Copy -Force
+Invoke-RestMethod -Method Post -Headers $H -ContentType "application/octet-stream" -Uri $up -InFile $Copy | Out-Null
+Remove-Item -LiteralPath $Copy -ErrorAction SilentlyContinue
 
 Write-Host ""
 Write-Host "Done: https://github.com/$User/$Repo/releases/tag/$Version"
