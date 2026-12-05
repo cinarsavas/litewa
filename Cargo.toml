@@ -1,0 +1,114 @@
+[package]
+name = "litewa"
+version = "0.7.6"
+edition = "2024"
+description = "Lightweight native WhatsApp desktop client (egui + whatsapp-rust)"
+license = "MIT"
+
+[dependencies]
+# Protocol. `simd` is off because it needs nightly (portable_simd); everything else is the default stack.
+whatsapp-rust = { version = "=0.7.0", default-features = false, features = [
+    "sqlite-storage", "tokio-transport", "tokio-runtime", "ureq-client", "tokio-native",
+    "voip-mlow", # 1:1 voice calls, pure-Rust codec (no libopus/cmake needed)
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+
+# UI: glow (OpenGL) instead of wgpu keeps the binary and RAM small.
+eframe = { version = "0.37", default-features = false, features = [
+    "glow", "default_fonts", "clipboard", "links", "wayland", "x11",
+] }
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
+qrcode = { version = "0.14", default-features = false }
+
+# Local cache + search (must match the libsqlite3-sys that whatsapp-rust's store pulls in).
+rusqlite = { version = "=0.39", features = ["bundled"] }
+
+notify-rust = "4"
+cpal = "0.18"
+opus-pure = "0.2"
+openh264 = "0.9"
+twemoji-assets = { version = "1.5", default-features = false, features = ["png"] }
+emojis = "0.9"
+unicode-segmentation = "1"
+ttf-parser = "0.25"
+rustybuzz = "0.20"
+wacore = { version = "=0.7.0", default-features = false }
+base64 = "0.22"
+arboard = { version = "3", default-features = false }
+auto-launch = "0.5"
+webp = "0.3"
+serde_json = "1"
+ab_glyph = "0.2"
+epaint_default_fonts = "0.37"
+async-channel = "2"
+ureq = "3"
+tray-icon = "0.26"
+rfd = "0.18"
+open = "5"
+mime_guess = "2"
+dirs = "7"
+chrono = "0.4"
+log = "0.4"
+env_logger = "0.11"
+anyhow = "1"
+parking_lot = "0.12"
+mp4 = "0.14"
+symphonia = { version = "0.5", default-features = false, features = ["aac", "isomp4", "mp3", "wav", "pcm", "ogg", "vorbis", "flac"] }
+tract-onnx = "0.23.11"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+spellbook = "0.4"
+flate2 = "1"
+
+
+
+# Fast day-to-day builds: dependencies are optimized once and cached, only LiteWA itself
+# recompiles (unoptimized) on each change. `cargo run` is what you want while hacking.
+[target.'cfg(windows)'.dependencies]
+global-hotkey = "0.7"
+nokhwa = { version = "0.10", features = ["input-msmf"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nokhwa = { version = "0.10", features = ["input-v4l"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Optimized build without the slow whole-program steps: incremental rebuilds take seconds.
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+incremental = true
+strip = true
+panic = "abort"
+
+# LiteWA's own code: opt-level 2 (the sticker maker, video player and per-frame UI work need
+# it to stay smooth); dependencies stay at opt-level 3.
+[profile.release.package.litewa]
+opt-level = 2
+
+# Smallest/fastest binary for publishing. Slow to build: `cargo build --profile dist`
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+incremental = false
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.dist.package.litewa]
+opt-level = 3
+
+# whatsapp-rust 0.7.0 with two small LiteWA additions (app-state hook for favourite stickers,
+# re-sync of the regular_low collection): see vendor/whatsapp-rust/src/lib.rs, client/app_state.rs
+[patch.crates-io]
+whatsapp-rust = { path = "vendor/whatsapp-rust" }
+# wacore 0.7.0 + one LiteWA hook: favourite stickers inside a too-old app-state snapshot
+wacore = { path = "vendor/wacore" }
