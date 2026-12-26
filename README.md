@@ -31,13 +31,13 @@
 - **No install, no browser.** One `.exe`. Your phone stays the main device; LiteWA is a linked device, like WhatsApp Web.
 - **End-to-end encrypted.** Messages are encrypted with the Signal protocol, as in the official apps. Everything is stored on your PC.
 - **Yours to style.** Nine complete styles, each in dark and light, plus wallpapers, accent colours, fonts, emoji sets and sounds.
-- **Smooth.** Eased scrolling, gliding selections and real liquid glass, with a switch for each effect if your PC is slow.
+- **Smooth.** Spring animations in step with your monitor's refresh rate, and real liquid glass, with a switch for each effect if your PC is slow.
 
 ## Features
 
 | | |
 |---|---|
-| **Messages** | Text, photos, videos, voice notes (1×/1.5×/2×, seekable), documents, stickers and GIFs (animated), polls, link previews, replies, reactions, edits, deletes, view-once, disappearing messages, pinned messages, starred messages, photo albums |
+| **Messages** | Text, photos, videos, voice notes (real sound wave, 1×/1.5×/2×, seekable), documents, stickers and GIFs (animated), polls, link previews, replies, reactions, edits, deletes, view-once, disappearing messages, pinned messages, starred messages, photo albums |
 | **Read receipts that work** | Ticks go blue in groups only once everyone has read it. **Message info** shows who it was delivered to and read by, with times |
 | **Chats & groups** | Create and manage groups (members, admins, invite links), mute, archive, pin, block, export to .txt, pop a chat out into a small always-on-top window |
 | **Emoji & stickers** | A picker with frequently used emoji (from what you really send), skin tones and search, plus sticker favourites, recents and packs. Import sticker packs, make stickers from photos, use your own emoji images, or **turn a colour emoji font into your emoji** (e.g. Apple Color Emoji) |
@@ -45,6 +45,8 @@
 | **Look** | 9 styles (below), accent colours with a colour picker, wallpapers for the app and per chat (fit, blur, dim), separate fonts for app text, messages and names |
 | **Sounds** | 10 message sounds, 10 ringtones, or your own files (mp3, wav, ogg, flac, m4a) |
 | **Everyday stuff** | Paste images and files with <kbd>Ctrl</kbd>+<kbd>V</kbd>, drag & drop, Turkish + English spell check, a photo viewer with zoom/rotate/save, full-text search, notifications that skip messages you've already read on your phone |
+| **Calls** | Voice and video, 1:1 and in groups, screen sharing, echo cancellation and noise removal |
+| **Text helpers** | Voice messages to text on your PC; optional chat summaries and translation with Claude (your own API key) |
 | **Privacy** | Choose when you appear online (window focused / app open / never), WhatsApp's privacy settings, an optional PIN lock, multiple accounts |
 
 <p align="center">
@@ -100,7 +102,7 @@ Everything stays on your PC, in `%APPDATA%\LiteWA`:
 
 Downloaded photos, videos and files go to your temp folder, not your documents. Use **Save as…** to keep one. To unlink, remove LiteWA under **Linked devices** on your phone and delete the folder.
 
-LiteWA has no telemetry, account or server of its own. It talks only to WhatsApp, plus the websites you send links to, which it opens to build link previews (you can turn that off).
+LiteWA has no telemetry, account or server of its own. It talks to WhatsApp and to the websites you send links to, which it opens to build link previews (you can turn that off). Two features go further, and only when you use them: turning voice messages into text downloads a speech recognizer once from GitHub and Hugging Face (it then runs on your PC), and Claude, which is off by default, gets the messages you ask it to summarize or translate. Your Anthropic API key is stored encrypted for your Windows account.
 
 ## FAQ
 
@@ -130,6 +132,6 @@ cargo build --profile dist       # the slower, fully optimised build used for re
 
 LiteWA is released under the **MIT license** (see [LICENSE](LICENSE)).
 
-It's built on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) (MIT), [egui / eframe](https://github.com/emilk/egui), [SQLite](https://sqlite.org) via rusqlite, [spellbook](https://github.com/helix-editor/spellbook) with Hunspell dictionaries, [symphonia](https://github.com/pdeljanov/Symphonia) for audio, [rustybuzz](https://github.com/harfbuzz/rustybuzz) and [Phosphor icons](https://phosphoricons.com). Emoji images come from Noto Emoji, Microsoft Fluent Emoji, Twemoji and OpenMoji, under their own licenses.
+It's built on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) (MIT), [egui / eframe](https://github.com/emilk/egui), [SQLite](https://sqlite.org) via rusqlite, [rust-glass](https://github.com/MasterKPG/rust-glass) (MIT, the Liquid Glass material, springs and liquid shapes), [nnnoiseless](https://github.com/jneem/nnnoiseless) (BSD, call noise suppression), [sonora](https://github.com/dignifiedquire/sonora) (BSD, WebRTC's echo cancellation), [windows-capture](https://github.com/NiiightmareXD/windows-capture) (screen sharing), [whisper.cpp](https://github.com/ggml-org/whisper.cpp) (MIT, voice messages to text), [spellbook](https://github.com/helix-editor/spellbook) with Hunspell dictionaries, [symphonia](https://github.com/pdeljanov/Symphonia) for audio, [rustybuzz](https://github.com/harfbuzz/rustybuzz) and [Phosphor icons](https://phosphoricons.com). Emoji images come from Noto Emoji, Microsoft Fluent Emoji, Twemoji and OpenMoji, under their own licenses.
 
 WhatsApp is a trademark of Meta Platforms, Inc. LiteWA is an independent project and isn't affiliated with WhatsApp or Meta.

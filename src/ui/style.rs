@@ -408,6 +408,76 @@ pub(crate) fn surface(p: &egui::Painter, r: egui::Rect, radius: f32, fill: Color
     }
 }
 
+/// Fill of everything that opens on top: menus, dialogs, toasts. In Liquid Glass this colour is
+/// swapped for real glass at the end of the frame (`glass_popups`); without it, it's solid.
+pub(crate) fn popup_fill() -> Color32 {
+    match (style(), light()) {
+        (1, true) => rgb(0xf6, 0xf4, 0xfe),
+        (1, false) => rgb(0x1e, 0x1b, 0x36),
+        _ => HEADER(),
+    }
+}
+
+/// Liquid Glass: turns the background of every open menu, dialog and tooltip into thick glass,
+/// egui's own ones included.
+pub(crate) fn glass_popups(ctx: &egui::Context) {
+    if !real_glass() {
+        return;
+    }
+    let layers = ctx.memory(|m| m.areas().visible_layer_ids());
+    ctx.graphics_mut(|g| {
+        for l in layers {
+            if matches!(l.order, egui::Order::Background) {
+                continue;
+            }
+            let Some(list) = g.get_mut(l) else { continue };
+            for i in 0..list.next_idx().0 {
+                list.mutate_shape(egui::layers::ShapeIdx(i), |s| glass_swap(&mut s.shape));
+            }
+        }
+    });
+}
+
+fn menu_tint() -> Color32 {
+    if light() { rgba(0xff, 0xff, 0xff, 150) } else { rgba(0x14, 0x12, 0x26, 210) }
+}
+
+/// Rectangles in the popup colour become glass.
+pub(crate) fn glass_swap(s: &mut egui::Shape) {
+    if !real_glass() {
+        return;
+    }
+    let want = popup_fill();
+    match s {
+        egui::Shape::Vec(v) => {
+            let before = v.iter().filter(|s| matches!(s, egui::Shape::Callback(_))).count();
+            v.iter_mut().for_each(glass_swap);
+            if v.iter().filter(|s| matches!(s, egui::Shape::Callback(_))).count() > before {
+                // the glass casts its own shadow; egui's would show through it as dirt
+                v.retain(|s| !matches!(s, egui::Shape::Rect(r) if r.blur_width > 0.0));
+            }
+        }
+        egui::Shape::Rect(r) if r.fill.a() > 0 && r.blur_width == 0.0 => {
+            // fading popups: the same colour, only more transparent
+            let [a, b, c, alpha] = r.fill.to_srgba_unmultiplied();
+            let near = |x: u8, y: u8| x.abs_diff(y) <= if alpha > 60 { 5 } else { 24 };
+            if near(a, want.r()) && near(b, want.g()) && near(c, want.b()) {
+                *s = glass_shape_ex(r.rect, r.corner_radius.nw as f32, menu_tint(), Glass::Menu, alpha as f32 / 255.0);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Two menu panes melted into one piece of glass: (rect, corner, reach) of the second.
+pub(crate) fn melted_menu(r: egui::Rect, radius: f32, mate: (egui::Rect, f32, f32), opacity: f32) -> egui::Shape {
+    if !r.is_positive() || !mate.0.is_positive() {
+        return egui::Shape::Noop;
+    }
+    let radius = radius.min(r.width() / 2.0).min(r.height() / 2.0);
+    super::liquid::shape(super::liquid::Pane { rect: r, radii: [radius; 4], material: material(Glass::Menu), tint: super::liquid::tint_of(menu_tint()), dark: !light(), opacity, mate: Some(mate) }, false)
+}
+
 /// A `Frame` matching the style (cards, dialogs).
 pub(crate) fn card_frame(fill: Color32) -> egui::Frame {
     let l = look();
@@ -504,8 +574,25 @@ pub(crate) fn paint_backdrop_in(ctx: &egui::Context, p: &egui::Painter, r: egui:
     p.image(t.id(), r, uv, Color32::WHITE);
 }
 
+/// What a piece of glass is used for (decides how thick and clear it is).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Glass {
+    /// side panels, the picker: thick and frosted
+    Panel,
+    /// menus and dialogs: like a panel, but dense enough to read over any text
+    Menu,
+    /// floating bars: header, message box
+    Bar,
+    /// small things that sit on other glass: chips, cards, buttons
+    Card,
+    /// the selection gliding over a list: a clear lens
+    Lens,
+    /// that selection on its way: a drop
+    Blob,
+}
+
 pub(crate) fn glass_shape(r: egui::Rect, radius: f32, tint: Color32) -> egui::Shape {
-    glass_shape_ex(r, radius, tint, 4.0)
+    glass_shape_ex(r, radius, tint, Glass::Panel, 1.0)
 }
 
 /// Settings → Performance → "Shadows": off = no soft shadows anywhere (less to draw).
@@ -518,21 +605,51 @@ pub(crate) fn shadows() -> bool {
 /// Settings → Performance → "Real glass": off = cheap translucent panes, no screen copies.
 pub(crate) static REAL_GLASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// A frosted Aero pane (GPU), or a plain glossy pane if the GPU path isn't available.
-pub(crate) fn glass_shape_ex(r: egui::Rect, radius: f32, tint: Color32, blur: f32) -> egui::Shape {
+/// A pane of liquid glass (GPU), or a plain glossy pane if the GPU path isn't available.
+pub(crate) fn glass_shape_ex(r: egui::Rect, radius: f32, tint: Color32, kind: Glass, opacity: f32) -> egui::Shape {
+    use super::liquid::Pane;
     if r.width() < 2.0 || r.height() < 2.0 {
         return egui::Shape::Noop;
     }
     let radius = radius.min(r.width() / 2.0).min(r.height() / 2.0);
     if super::liquid::GL_BROKEN.load(Ordering::Relaxed) {
-        return gloss_shape(r, radius, tint.to_opaque().gamma_multiply(0.85));
+        return gloss_shape(r, radius, tint.to_opaque().gamma_multiply(0.85 * opacity));
     }
     if !REAL_GLASS.load(Ordering::Relaxed) {
-        return gloss_shape(r, radius, tint);
+        return gloss_shape(r, radius, tint.gamma_multiply(opacity));
     }
-    let bend = (r.width().min(r.height()) * 0.3).clamp(6.0, 22.0);
-    let p = super::liquid::Params { radius, tint: super::liquid::tint_of(tint), blur, bend, light: super::liquid::light() };
-    super::liquid::shape(r, p)
+    let m = material(kind);
+    super::liquid::shape(Pane { rect: r, radii: [radius; 4], material: m, tint: super::liquid::tint_of(tint), dark: !light(), opacity, mate: None }, false)
+}
+
+fn material(kind: Glass) -> super::liquid::Material {
+    use super::liquid::Material;
+    let mut m = match kind {
+        Glass::Panel => Material::THICK,
+        Glass::Menu => Material { blur: 16.0, dark_range: (0.09, 0.30, 0.6), light_range: (0.72, 0.995, 0.2), ..Material::THICK.scaled(0.7) },
+        Glass::Bar => Material { blur: 7.0, shadow: 0.10, shadow_radius: 14.0, ..Material::REGULAR },
+        Glass::Card => Material { blur: 1.5, shadow: 0.0, ..Material::REGULAR.scaled(0.55) },
+        Glass::Lens => Material { shadow: if light() { 0.05 } else { 0.1 }, ..Material::LENS },
+        Glass::Blob => Material::BLOB,
+    };
+    if !shadows() {
+        m.shadow = 0.0;
+    }
+    m
+}
+
+/// The glass of a selection: a clear lens at rest that turns into a drop with coloured edges the
+/// more it is `moving` (0..1).
+pub(crate) fn selection_glass(r: egui::Rect, radius: f32, tint: Color32, moving: f32) -> egui::Shape {
+    if !real_glass() || !r.is_positive() {
+        return glass_shape_ex(r, radius, tint, Glass::Lens, 1.0);
+    }
+    let k = (r.height() / 44.0).clamp(0.5, 1.4);
+    let m = material(Glass::Lens).lerp(&material(Glass::Blob).scaled(k), moving);
+    let tint = tint.gamma_multiply(1.0 - 0.7 * moving);
+    let most = r.width().min(r.height()) / 2.0;
+    let radius = egui::lerp(radius..=most, 0.5 * moving).min(most);
+    super::liquid::shape(super::liquid::Pane { rect: r, radii: [radius; 4], material: m, tint: super::liquid::tint_of(tint), dark: !light(), opacity: 1.0, mate: None }, false)
 }
 
 /// Is real (GPU) glass on right now?
@@ -545,10 +662,11 @@ pub(crate) fn glass_bubble(r: egui::Rect, cr: CornerRadius, tint: Color32) -> eg
     if !real_glass() || r.width() < 2.0 || r.height() < 2.0 {
         return gloss_shape_cr(r, cr, tint);
     }
-    let radius = (cr.nw.max(cr.ne).max(cr.sw).max(cr.se) as f32).min(r.height() / 2.0);
-    let bend = (r.height() * 0.28).clamp(5.0, 12.0);
-    let p = super::liquid::Params { radius, tint: super::liquid::tint_of(tint), blur: 6.0, bend, light: super::liquid::light() };
-    super::liquid::shape_snap(r, p)
+    use super::liquid::{Material, Pane};
+    let most = r.height().min(r.width()) / 2.0;
+    let m = Material { blur: 5.0, shadow: if shadows() { 0.05 } else { 0.0 }, ..Material::REGULAR.scaled(0.75) };
+    let radii = [cr.nw, cr.ne, cr.se, cr.sw].map(|x| (x as f32).min(most));
+    super::liquid::shape(Pane { rect: r, radii, material: m, tint: super::liquid::tint_of(tint), dark: !light(), opacity: 1.0, mate: None }, true)
 }
 
 /// Cheap glossy shape (no copy of the background): bubbles, chips, buttons.
@@ -587,7 +705,7 @@ pub(crate) fn gloss_shape_cr(r: egui::Rect, cr: CornerRadius, base: Color32) -> 
 }
 
 pub(crate) fn paint_glass(p: &egui::Painter, r: egui::Rect, radius: f32, tint: Color32) {
-    p.add(gloss_shape(r, radius, tint));
+    p.add(if real_glass() { glass_shape_ex(r, radius, tint, Glass::Card, p.opacity()) } else { gloss_shape(r, radius, tint) });
 }
 
 /// Glass panels: frames get no fill; `glass_slot` before the content, `glass_fill` after.
@@ -655,17 +773,17 @@ impl App {
 /// Highlight of the open chat in the list, per style.
 pub(crate) fn selected_row(p: &egui::Painter, r: egui::Rect, k: f32) {
     let mut v = vec![];
-    selected_row_shapes(p, r, k, &mut v);
+    selected_row_shapes(p, r, k, 0.0, &mut v);
     p.extend(v);
 }
 
 /// The selected chat's highlight, as shapes (the chat list glides it from row to row).
-pub(crate) fn selected_row_shapes(_p: &egui::Painter, r: egui::Rect, k: f32, v: &mut Vec<egui::Shape>) {
+pub(crate) fn selected_row_shapes(_p: &egui::Painter, r: egui::Rect, k: f32, moving: f32, v: &mut Vec<egui::Shape>) {
     let fill = |r: egui::Rect, rad: f32, c: Color32| egui::Shape::Rect(egui::epaint::RectShape::filled(r, CornerRadius::same(rad as u8), c));
     match style() {
         1 => {
             // a lens of liquid glass sliding over the list
-            v.push(glass_shape_ex(r, 16.0, Color32::from_white_alpha(if light() { 70 } else { 18 }), 1.5));
+            v.push(selection_glass(r, 16.0, Color32::from_white_alpha(if light() { 110 } else { 30 }), moving * 0.6));
         }
         2 | 6 => {
             v.push(gloss_shape(r, if style() == 6 { 3.0 } else { 8.0 }, SELECTED()));
@@ -725,11 +843,11 @@ pub(crate) fn rail_radius() -> f32 {
 }
 
 /// Selected tab in the left rail, per style.
-pub(crate) fn selected_rail(p: &egui::Painter, r: egui::Rect, k: f32) {
+pub(crate) fn selected_rail(p: &egui::Painter, r: egui::Rect, k: f32, moving: f32) {
     match style() {
         1 => {
             // a small liquid-glass lens over the icon (it bends the rail as it glides)
-            p.add(glass_shape_ex(r, 13.0, Color32::from_white_alpha(if light() { 80 } else { 22 }), 1.0));
+            p.add(selection_glass(r, 13.0, Color32::from_white_alpha(if light() { 120 } else { 36 }), moving));
         }
         2 | 6 => {
             p.add(gloss_shape(r, if style() == 6 { 3.0 } else { 9.0 }, if style() == 6 { Color32::from_white_alpha(70) } else { rgb(0x56, 0x5e, 0x6b) }));

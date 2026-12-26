@@ -35,6 +35,7 @@ pub use wacore::voip::{
     AudioCodec, AudioConfig, AudioFormat, AudioIo, AudioRtpProfile, EncodedAudioFrame,
     OpusMlowPacketError, depacketize_opus_from_mlow, packetize_opus_for_mlow,
 };
+pub use wacore::voip::{OPUS_DECODER, OpusDecode}; // LiteWA
 pub use wacore::voip::{CallEvent, GroupCallState, GroupStateApply, VideoUpgradeToken};
 // `CallEvent::VideoStateChanged` carries this; surface it next to CallEvent (it lives in wacore).
 pub use wacore::types::call::VideoState;

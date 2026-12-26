@@ -48,7 +48,6 @@ impl App {
         if !self.attach_open {
             return;
         }
-        let t = self.anim_bool(ctx, "attach_menu_t", true, 0.16);
         let h = ITEMS.len() as f32 * 42.0 + 16.0;
         // width fits the longest label; the icon column sits right above the 📎 button
         let label_w = ITEMS.iter().map(|(_, l, _)| ctx.fonts_mut(|f| f.layout_no_wrap(l.to_string(), FontId::proportional(14.5), TEXT()).size().x)).fold(0.0, f32::max);
@@ -56,9 +55,8 @@ impl App {
         let pos = egui::pos2(anchor.center().x - 8.0 - 22.0, anchor.top() - h - 10.0);
         let mut picked = None;
         let area = egui::Area::new(egui::Id::unique("attach_menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
-            ui.set_opacity(t);
             egui::Frame::new()
-                .fill(HEADER())
+                .fill(style::popup_fill())
                 .corner_radius(14)
                 .stroke(Stroke::new(1.0, LINE()))
                 .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(90) })
@@ -80,13 +78,6 @@ impl App {
                     }
                 });
         });
-        // grow out of the 📎 button
-        if t < 1.0 {
-            let k = fx::ease(t);
-            let s = 0.9 + 0.1 * k;
-            let origin = area.response.rect.left_bottom();
-            ctx.set_transform_layer(area.response.layer_id, egui::emath::TSTransform::new(origin.to_vec2() * (1.0 - s) + Vec2::new(0.0, (1.0 - k) * 8.0), s));
-        }
         let clicked_outside = ctx.input(|i| i.pointer.any_click())
             && !area.response.rect.contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default())
             && !anchor.contains(ctx.input(|i| i.pointer.interact_pos()).unwrap_or_default());
@@ -145,7 +136,7 @@ impl App {
                 egui::Window::new("Send contact").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(search).hint_text("\u{E30C} Search").desired_width(320.0));
                     let q = db::fold(search);
-                    egui::ScrollArea::vertical().id_salt("attach_148").max_height(380.0).show(ui, |ui| {
+                    scroller::elastic(ui, "attach_148", egui::ScrollArea::vertical().id_salt("attach_148").max_height(380.0), |area, ui| area.show(ui, |ui| {
                         for (jid, name) in list.iter().filter(|(_, n)| q.is_empty() || db::fold(n).contains(&q)).take(300) {
                             let (r, resp) = ui.allocate_exact_size(Vec2::new(320.0, 44.0), Sense::click());
                             if resp.hovered() {
@@ -158,7 +149,7 @@ impl App {
                                 self.attach_dialog_state = AttachDialog::None;
                             }
                         }
-                    });
+                    }));
                 });
                 if matches!(self.attach_dialog_state, AttachDialog::None) && keep {
                     // a contact was picked this frame

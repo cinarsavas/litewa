@@ -1,10 +1,11 @@
-//! Microphone/speaker plumbing for calls. WhatsApp's media engine wants 16 kHz mono i16 in
-//! 960-sample (60 ms) frames; sound cards usually run at 44.1/48 kHz stereo f32, so we resample here.
+//! Microphone/speaker plumbing for calls and voice notes. WhatsApp's media engine wants 16 kHz
+//! mono i16 in 960-sample (60 ms) frames; sound cards usually run at 44.1/48 kHz stereo f32.
+//! The signal processing (resampling, noise suppression, levelling, playout) is in `dsp.rs`.
 
+use crate::dsp;
 use anyhow::{Context as _, Result, anyhow};
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample};
-use std::collections::VecDeque;
 use std::sync::mpsc;
 
 pub const RATE: u32 = 16_000;
@@ -38,8 +39,10 @@ pub fn start() -> Result<(AudioIo, async_channel::Receiver<Vec<i16>>, async_chan
                 let host = cpal::default_host();
                 let input = pick_input(&host)?;
                 let output = pick_output(&host)?;
-                let i = build_input(&input, mic_tx).context("microphone")?;
-                let o = build_output(&output, play_rx).context("speaker")?;
+                let on = |f: &std::sync::atomic::AtomicBool| f.load(std::sync::atomic::Ordering::Relaxed);
+                let played = on(&ECHO_CANCELLATION).then(dsp::EchoRef::default);
+                let i = build_input(&input, mic_tx, dsp::Clean { call: true, noise: on(&NOISE_SUPPRESSION), echo: played.clone() }).context("microphone")?;
+                let o = build_output(&output, play_rx, dsp::Playout::CALL, played).context("speaker")?;
                 i.play().map_err(|e| anyhow!("start mic: {e}"))?;
                 o.play().map_err(|e| anyhow!("start speaker: {e}"))?;
                 Ok((i, o))
@@ -65,7 +68,7 @@ pub fn start_mic() -> Result<(AudioIo, async_channel::Receiver<Vec<i16>>)> {
     let io = spawn_streams(move || {
         let host = cpal::default_host();
         let input = pick_input(&host)?;
-        let i = build_input(&input, tx).context("microphone")?;
+        let i = build_input(&input, tx, dsp::Clean::default()).context("microphone")?;
         i.play().map_err(|e| anyhow!("start mic: {e}"))?;
         Ok(vec![i])
     })?;
@@ -78,7 +81,7 @@ pub fn start_speaker() -> Result<(AudioIo, async_channel::Sender<Vec<i16>>)> {
     let io = spawn_streams(move || {
         let host = cpal::default_host();
         let output = pick_output(&host)?;
-        let o = build_output(&output, rx).context("speaker")?;
+        let o = build_output(&output, rx, dsp::Playout::NOTE, None).context("speaker")?;
         o.play().map_err(|e| anyhow!("start speaker: {e}"))?;
         Ok(vec![o])
     })?;
@@ -102,13 +105,13 @@ fn spawn_streams(build: impl FnOnce() -> Result<Vec<cpal::Stream>> + Send + 'sta
     Ok(AudioIo { stop: Some(stop_tx) })
 }
 
-fn build_input(dev: &cpal::Device, tx: async_channel::Sender<Vec<i16>>) -> Result<cpal::Stream> {
+fn build_input(dev: &cpal::Device, tx: async_channel::Sender<Vec<i16>>, clean: dsp::Clean) -> Result<cpal::Stream> {
     let cfg = dev.default_input_config().map_err(|e| anyhow!("{e}"))?;
     let fmt = cfg.sample_format();
     let config = cfg.config();
     macro_rules! go {
         ($t:ty) => {
-            input_stream::<$t>(dev, config, tx)
+            input_stream::<$t>(dev, config, tx, clean)
         };
     }
     match fmt {
@@ -121,39 +124,30 @@ fn build_input(dev: &cpal::Device, tx: async_channel::Sender<Vec<i16>>) -> Resul
     }
 }
 
-fn input_stream<T>(dev: &cpal::Device, config: cpal::StreamConfig, tx: async_channel::Sender<Vec<i16>>) -> Result<cpal::Stream>
+fn input_stream<T>(dev: &cpal::Device, config: cpal::StreamConfig, tx: async_channel::Sender<Vec<i16>>, clean: dsp::Clean) -> Result<cpal::Stream>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let ch = config.channels.max(1) as usize;
-    let step = config.sample_rate as f64 / RATE as f64; // input samples per output sample
-    let mut pos = 0.0f64; // fractional read position into `hist`
-    let mut hist: Vec<f32> = Vec::with_capacity(8192);
+    let mut chain = dsp::MicChain::new(config.sample_rate, clean);
+    let mut mono: Vec<f32> = Vec::with_capacity(4096);
+    let mut out: Vec<f32> = Vec::with_capacity(4096);
     let mut frame: Vec<i16> = Vec::with_capacity(FRAME);
     let stream = dev
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _| {
-                // downmix to mono
-                for c in data.chunks(ch) {
-                    let s: f32 = c.iter().map(|x| f32::from_sample(*x)).sum::<f32>() / ch as f32;
-                    hist.push(s);
-                }
-                // resample (box filter over each step: cheap anti-aliasing for voice)
-                while pos + step < hist.len() as f64 {
-                    let a = pos as usize;
-                    let b = ((pos + step) as usize).max(a + 1).min(hist.len());
-                    let avg = hist[a..b].iter().sum::<f32>() / (b - a) as f32;
-                    frame.push((avg.clamp(-1.0, 1.0) * 32767.0) as i16);
-                    pos += step;
+                mono.clear();
+                mono.extend(data.chunks(ch).map(|c| c.iter().map(|x| f32::from_sample(*x)).sum::<f32>() / ch as f32));
+                out.clear();
+                chain.process(&mono, &mut out);
+                for &s in &out {
+                    frame.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
                     if frame.len() == FRAME {
                         let _ = tx.try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
                     }
                 }
-                let used = pos as usize;
-                hist.drain(..used);
-                pos -= used as f64;
             },
             |e| log::warn!("mic error: {e}"),
             None,
@@ -162,13 +156,13 @@ where
     Ok(stream)
 }
 
-fn build_output(dev: &cpal::Device, rx: async_channel::Receiver<Vec<i16>>) -> Result<cpal::Stream> {
+fn build_output(dev: &cpal::Device, rx: async_channel::Receiver<Vec<i16>>, buffer: dsp::Playout, played: Option<dsp::EchoRef>) -> Result<cpal::Stream> {
     let cfg = dev.default_output_config().map_err(|e| anyhow!("{e}"))?;
     let fmt = cfg.sample_format();
     let config = cfg.config();
     macro_rules! go {
         ($t:ty) => {
-            output_stream::<$t>(dev, config, rx)
+            output_stream::<$t>(dev, config, rx, buffer, played)
         };
     }
     match fmt {
@@ -181,51 +175,32 @@ fn build_output(dev: &cpal::Device, rx: async_channel::Receiver<Vec<i16>>) -> Re
     }
 }
 
-fn output_stream<T>(dev: &cpal::Device, config: cpal::StreamConfig, rx: async_channel::Receiver<Vec<i16>>) -> Result<cpal::Stream>
+fn output_stream<T>(dev: &cpal::Device, config: cpal::StreamConfig, rx: async_channel::Receiver<Vec<i16>>, buffer: dsp::Playout, played: Option<dsp::EchoRef>) -> Result<cpal::Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
     let ch = config.channels.max(1) as usize;
-    let step = RATE as f64 / config.sample_rate as f64; // 16k samples per device sample
-    let mut buf: VecDeque<f32> = VecDeque::with_capacity(RATE as usize);
-    let mut pos = 0.0f64;
-    let mut primed = false;
-    let max_buffer = (RATE as usize) * 3 / 10; // cap latency at ~300 ms
-    let prime = FRAME * 2; // ~120 ms jitter buffer before starting playout
+    let mut player = dsp::Player::new(config.sample_rate, buffer);
+    let mut to48 = (config.sample_rate != 48_000).then(|| dsp::Resampler::new(config.sample_rate, 48_000));
+    let (mut heard, mut tmp) = (Vec::with_capacity(4096), Vec::with_capacity(4096));
     let stream = dev
         .build_output_stream::<T, _, _>(
             config,
             move |out: &mut [T], _| {
                 while let Ok(f) = rx.try_recv() {
-                    buf.extend(f.iter().map(|s| *s as f32 / 32768.0));
+                    player.push(&f);
                 }
-                while buf.len() > max_buffer {
-                    buf.pop_front();
-                }
-                if !primed && buf.len() >= prime {
-                    primed = true;
-                }
+                heard.clear();
                 for frame in out.chunks_mut(ch) {
-                    let v = if primed && buf.len() >= 2 {
-                        let i = pos as usize;
-                        let frac = (pos - i as f64) as f32;
-                        let v = buf[i] * (1.0 - frac) + buf[(i + 1).min(buf.len() - 1)] * frac;
-                        pos += step;
-                        let used = pos as usize;
-                        if used > 0 {
-                            let n = used.min(buf.len());
-                            buf.drain(..n);
-                            pos -= n as f64;
-                        }
-                        v
-                    } else {
-                        primed = false; // underrun: re-buffer
-                        0.0
-                    };
+                    let v = player.next();
+                    heard.push(v);
                     let s = T::from_sample(v);
                     for o in frame.iter_mut() {
                         *o = s;
                     }
+                }
+                if let Some(p) = &played {
+                    p.played(&heard, &mut to48, &mut tmp);
                 }
             },
             |e| log::warn!("speaker error: {e}"),
@@ -235,6 +210,12 @@ where
     Ok(stream)
 }
 
+
+/// Settings → Calls: take background noise out of your microphone during calls.
+pub static NOISE_SUPPRESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Settings → Calls: keep the other side from hearing themselves through your speakers.
+pub static ECHO_CANCELLATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Devices chosen in Settings (empty = system default).
 pub static MIC: parking_lot::Mutex<String> = parking_lot::Mutex::new(String::new());
@@ -276,4 +257,60 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
     let ins = host.input_devices().map(|it| it.map(|d| dev_name(&d)).filter(|n| !n.is_empty()).collect()).unwrap_or_default();
     let outs = host.output_devices().map(|it| it.map(|d| dev_name(&d)).filter(|n| !n.is_empty()).collect()).unwrap_or_default();
     (ins, outs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole way a friend's voice takes through this PC during a call: into the call's speaker
+    /// channel, and out of the real sound card (very quietly), as Windows records it there.
+    #[test]
+    #[ignore = "plays a quiet tone on the real sound card"]
+    fn a_voice_in_a_call_comes_out_of_the_sound_card() {
+        let host = cpal::default_host();
+        let speaker = pick_output(&host).unwrap();
+        println!("speaker: {}", dev_name(&speaker));
+        let cfg = speaker.default_output_config().unwrap().config();
+        let (rate, ch) = (cfg.sample_rate as f32, cfg.channels as usize);
+        let heard = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<f32>::new()));
+        let h = heard.clone();
+        // an output device opened as input records what is being played on it
+        let tap = speaker.build_input_stream::<f32, _, _>(cfg, move |d: &[f32], _| h.lock().extend(d.chunks(ch).map(|c| c[0])), |e| println!("{e}"), None).unwrap();
+        tap.play().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        // how strong 6137 Hz is, in short pieces (the player runs a hair faster or slower to keep
+        // up with the sound card, which would blur a long measurement); the middle one counts
+        let level = || {
+            let h = std::mem::take(&mut *heard.lock());
+            let n = rate as usize / 50;
+            let mut v: Vec<f32> = h[h.len() / 4..]
+                .chunks_exact(n)
+                .map(|c| {
+                    let (mut re, mut im) = (0.0f32, 0.0f32);
+                    for (i, s) in c.iter().enumerate() {
+                        let p = 2.0 * std::f32::consts::PI * 6137.0 * i as f32 / rate;
+                        re += s * p.cos();
+                        im += s * p.sin();
+                    }
+                    2.0 * re.hypot(im) / n as f32
+                })
+                .collect();
+            v.sort_by(f32::total_cmp);
+            v[v.len() / 2]
+        };
+        let before = level();
+        let (_io, mic, play) = start().unwrap();
+        let (t0, mut n) = (std::time::Instant::now(), 0usize);
+        for k in 0..150u64 {
+            let f: Vec<i16> = (0..320).map(|i| ((2.0 * std::f32::consts::PI * 6137.0 * (n + i) as f32 / RATE as f32).sin() * 330.0) as i16).collect();
+            n += 320;
+            let _ = play.try_send(f); // as the call engine does
+            std::thread::sleep((t0 + std::time::Duration::from_millis(20 * (k + 1))).saturating_duration_since(std::time::Instant::now()));
+        }
+        let during = level();
+        println!("before {before:.4}, during {during:.4} (sent 0.0101); {} microphone frames", mic.len());
+        assert!(during - before > 0.005, "nothing came out");
+        assert!(!mic.is_empty(), "the microphone gave nothing");
+    }
 }

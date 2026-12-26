@@ -104,6 +104,15 @@ pub(super) fn custom_emoji_dir() -> std::path::PathBuf {
 static CUSTOM: parking_lot::Mutex<Option<HashMap<String, std::path::PathBuf>>> = parking_lot::Mutex::new(None);
 static CUSTOM_BYTES: parking_lot::Mutex<Option<HashMap<String, Option<&'static [u8]>>>> = parking_lot::Mutex::new(None);
 
+/// Looks through your own emoji and the current set ahead of time (on its own thread): opening
+/// Settings used to stop for that.
+pub(super) fn index_emoji() {
+    std::thread::spawn(|| {
+        pack_index((EMOJI_STYLE.load(std::sync::atomic::Ordering::Relaxed) as usize).min(3));
+        custom_index(|_| ());
+    });
+}
+
 /// Forget the folder index (after you add or change files).
 pub(super) fn reload_custom_emoji() {
     *CUSTOM.lock() = None;
@@ -201,79 +210,74 @@ pub(super) fn maybe_emoji(g: &str) -> bool {
     g.chars().any(|c| (c as u32) >= 0x2190) && twemoji(g).is_some()
 }
 
+/// Bars of a voice message's wave.
+const WAVE_BARS: usize = 44;
+
 impl App {
     pub(super) fn emoji_tex(&mut self, ctx: &egui::Context, e: &str) -> Option<TextureHandle> {
         let png = twemoji(e)?;
         self.texture(ctx, &format!("em:{e}"), 72, || Some(png.to_vec()))
     }
 
-    /// Text with colour emoji. Plain text stays a single selectable label (fast path).
+    /// Text with links, *formatting* and colour emoji, as one selectable label. Copying gives
+    /// back exactly what's written, emoji included.
     pub(super) fn rich_text(&mut self, ui: &mut egui::Ui, text: &str, size: f32) {
-        let has_emoji = text.chars().any(|c| (c as u32) >= 0x2190) && text.graphemes(true).any(maybe_emoji);
-        if !has_emoji {
-            // links + *bold* _italic_ ~strike~ `mono`, laid out as one wrapping galley
-            let (job, links) = rich_job(text, size, TEXT(), ui.available_width());
-            let galley = ui.painter().layout_job(job);
-            let resp = ui.add(egui::Label::new(galley.clone()).selectable(true).sense(Sense::click_and_drag()));
-            if !links.is_empty()
-                && let Some(p) = resp.hover_pos()
-            {
-                let c = galley.cursor_from_pos(p - resp.rect.min).index.0;
-                if let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&c)) {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
-                        let _ = open::that_detached(url);
-                    }
-                    resp.on_hover_text(url.trim_start_matches("mailto:").trim_start_matches("tel:"));
-                }
-            }
-            return;
-        }
-        let ctx = ui.ctx().clone();
-        let graphemes: Vec<&str> = text.graphemes(true).collect();
+        self.rich_text_tail(ui, text, size, 0.0);
+    }
+
+    /// `tail`: room to leave free after the last line (the time of a message goes there). It is
+    /// only space, not characters, so it can't be selected or copied.
+    pub(super) fn rich_text_tail(&mut self, ui: &mut egui::Ui, text: &str, size: f32, tail: f32) {
+        let wrap = ui.available_width();
         // Emoji-only messages (up to 3) are shown big, like WhatsApp.
-        let only: Vec<&&str> = graphemes.iter().filter(|g| !g.trim().is_empty()).collect();
-        let big = only.len() <= 3 && only.iter().all(|g| maybe_emoji(g));
+        let mut n = 0;
+        let big = text.chars().any(|c| (c as u32) >= 0x2190)
+            && text.graphemes(true).filter(|g| !g.trim().is_empty()).all(|g| {
+                n += 1;
+                n <= 3 && maybe_emoji(g)
+            })
+            && n > 0;
         let esz = if big { 42.0 } else { size * 1.3 };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let mut run = String::new();
-            let flush = |ui: &mut egui::Ui, run: &mut String| {
-                if !run.is_empty() {
-                    // split on spaces so wrapping still works between words
-                    for w in run.split_inclusive(' ') {
-                        if let Some(url) = link_target(w.trim()) {
-                            let r = ui.add(egui::Label::new(RichText::new(w).font(msgf(size)).color(READ_BLUE()).underline()).sense(Sense::click()));
-                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                let _ = open::that_detached(url);
-                            }
-                        } else {
-                            ui.label(RichText::new(w).font(msgf(size)).color(TEXT()));
-                        }
-                    }
-                    run.clear();
-                }
-            };
-            for g in graphemes {
-                if g == "\n" || g == "\r\n" {
-                    flush(ui, &mut run);
-                    ui.end_row();
-                } else if maybe_emoji(g) {
-                    flush(ui, &mut run);
-                    match self.emoji_tex(&ctx, g) {
-                        Some(t) => {
-                            ui.add(egui::Image::new(&t).fit_to_exact_size(Vec2::splat(esz))).on_hover_text(g);
-                        }
-                        None => {
-                            ui.allocate_exact_size(Vec2::splat(esz), Sense::hover());
-                        }
-                    }
-                } else {
-                    run.push_str(g);
-                }
+        let RichJob { job, links, emoji } = rich_job(ui, text, size, esz, TEXT(), wrap);
+        let galley = ui.painter().layout_job(job);
+        let resp = ui.add(egui::Label::new(galley.clone()).selectable(true).sense(Sense::click_and_drag()));
+        let ctx = ui.ctx().clone();
+        if !emoji.is_empty() && ui.is_rect_visible(resp.rect) {
+            self.paint_emoji(ui.painter(), &ctx, &emoji, &galley, resp.rect.min, esz);
+        }
+        if tail > 0.0 {
+            let last = galley.rows.last().map(|r| r.rect().right()).unwrap_or(0.0);
+            if last + tail <= wrap {
+                let need = egui::Rect::from_min_max(resp.rect.min, egui::pos2(resp.rect.left() + last + tail, resp.rect.bottom()));
+                ui.expand_to_include_rect(need);
+            } else {
+                // no room beside the last line: the time gets a line of its own
+                ui.add_space(13.0);
             }
-            flush(ui, &mut run);
-        });
+        }
+        if !links.is_empty()
+            && let Some(p) = resp.hover_pos()
+        {
+            let c = galley.cursor_from_pos(p - resp.rect.min).index.0;
+            if let Some((_, url)) = links.iter().find(|(r, _)| r.contains(&c)) {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                if resp.clicked() {
+                    let _ = open::that_detached(url);
+                }
+                resp.on_hover_text(url.trim_start_matches("mailto:").trim_start_matches("tel:"));
+            }
+        }
+    }
+
+    /// Colour emoji over the room `append_emoji` kept for them: (char index, emoji).
+    pub(super) fn paint_emoji(&mut self, p: &egui::Painter, ctx: &egui::Context, emoji: &[(usize, String)], galley: &egui::Galley, origin: egui::Pos2, esz: f32) {
+        for (at, e) in emoji {
+            let r = galley.pos_from_cursor(egui::text::CCursor::new(*at));
+            let c = origin + Vec2::new(r.left() + esz / 2.0, r.center().y);
+            if let Some(t) = self.emoji_tex(ctx, e) {
+                p.image(t.id(), egui::Rect::from_center_size(c, Vec2::splat(esz * 0.94)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+            }
+        }
     }
 
     /// One line of text with colour emoji, painted at `left_center`, cut with "…" at `max_w`.
@@ -352,8 +356,11 @@ impl App {
     /// outside), with a search on top and a category bar at the bottom.
     pub(super) fn picker_popup(&mut self, ctx: &egui::Context, chat: &str) {
         let open = self.picker.is_some();
-        let t = self.anim_bool(ctx, "picker_open", open, 0.18);
-        if t <= 0.01 {
+        if !open {
+            // closed: next time it opens, "Frequently used" is put in its new order
+            self.emoji_shown = None;
+            self.emoji_sections = None;
+            self.picker_top = None;
             return;
         }
         let tab = self.picker.unwrap_or(self.picker_last);
@@ -361,20 +368,28 @@ impl App {
         let anchor = self.picker_anchor.unwrap_or(egui::Rect::from_min_size(egui::pos2(screen.left() + 20.0, screen.bottom() - 60.0), Vec2::splat(30.0)));
         let size = Vec2::new(430.0f32.min(screen.width() - 24.0), 460.0f32.min(anchor.top() - screen.top() - 24.0).max(240.0));
         let left = (anchor.left() - 10.0).clamp(screen.left() + 8.0, screen.right() - size.x - 8.0);
-        let rect = egui::Rect::from_min_size(egui::pos2(left, anchor.top() - 14.0 - size.y), size);
-        let k = fx::ease(t);
+        // The message box grows upwards as it fills. The picker then gives way at its bottom edge
+        // and its top stays put, so the emoji under the mouse doesn't move between two clicks.
+        let bottom = anchor.top() - 14.0;
+        let mut top = bottom - size.y;
+        match self.picker_top {
+            Some((y, h)) if h == screen.height() && (240.0..=size.y + 120.0).contains(&(bottom - y)) => top = y,
+            _ => self.picker_top = Some((top, screen.height())),
+        }
+        let size = Vec2::new(size.x, bottom - top);
+        let rect = egui::Rect::from_min_size(egui::pos2(left, top), size);
+        // pours out of the emoji button
+        flow::from(ctx, egui::Id::unique("picker_card"), egui::Rect::from_center_size(egui::pos2(anchor.center().x, rect.bottom() - 10.0), Vec2::splat(19.0)));
         let area = egui::Area::new(egui::Id::unique("picker_card"))
             .order(egui::Order::Foreground)
             .fixed_pos(rect.min)
-            .interactable(open)
             .show(ctx, |ui| {
-                ui.multiply_opacity(k);
                 let lk = look();
                 let radius = (lk.card as f32 + 4.0).min(18.0);
                 let p = ui.painter().clone();
                 // card: glass in Liquid Glass, the style's surface everywhere else
                 if style::style() == 1 {
-                    p.add(style::glass_shape_ex(rect, radius, if light() { Color32::from_rgba_unmultiplied(255, 255, 255, 170) } else { Color32::from_rgba_unmultiplied(18, 20, 32, 190) }, 10.0));
+                    p.rect_filled(rect, radius, style::popup_fill());
                 } else {
                     if style::shadows() {
                         p.add(egui::epaint::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(if light() { 45 } else { 120 }) }.as_shape(rect, CornerRadius::same(radius as u8)));
@@ -407,7 +422,6 @@ impl App {
                 });
             });
         let card = area.response.rect.union(rect);
-        super::features::pop_layer(ctx, area.response.layer_id, egui::Rect::from_min_size(rect.left_bottom(), Vec2::ZERO), if open { t } else { 1.0 });
         if open {
             let esc = ctx.input(|i| i.key_pressed(Key::Escape));
             let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.press_origin().is_some_and(|p| !card.contains(p) && !anchor.expand(4.0).contains(p)));
@@ -415,9 +429,6 @@ impl App {
             if (esc || outside) && self.sticker_maker.is_none() && self.confirm.is_none() {
                 self.picker = None;
             }
-        }
-        if t < 1.0 {
-            ctx.request_repaint();
         }
     }
 
@@ -459,7 +470,7 @@ impl App {
         ui.add_space(4.0);
         let q = self.emoji_search.trim().to_lowercase();
         // sections: (title, group index for the bar, emoji) — built once per search/tone/set
-        let key = format!("{q}\u{1f}{tone}\u{1f}{}\u{1f}{}", EMOJI_STYLE.load(std::sync::atomic::Ordering::Relaxed), self.recent_emojis.join(""));
+        let key = format!("{q}\u{1f}{tone}\u{1f}{}", EMOJI_STYLE.load(std::sync::atomic::Ordering::Relaxed));
         if let Some((k, v)) = &self.emoji_sections
             && *k == key
         {
@@ -486,7 +497,9 @@ impl App {
                 self.emoji_freq = Some(list);
             }
             let mut freq: Vec<String> = vec![];
-            for e in self.recent_emojis.iter().chain(self.emoji_freq.iter().flatten()) {
+            // the order it had when the picker opened: picking an emoji must not move it away
+            let recent = self.emoji_shown.get_or_insert_with(|| self.recent_emojis.clone());
+            for e in recent.iter().chain(self.emoji_freq.iter().flatten()) {
                 // kept as you used them (skin tones included), but ❤ and ❤️ are the same heart
                 let e = canonical_emoji(e);
                 if !freq.contains(&e) && has_emoji(&e) {
@@ -530,7 +543,7 @@ impl App {
                 ui.allocate_space(ui.available_size());
                 return;
             }
-            egui::ScrollArea::vertical().id_salt(("emoji_all", q.is_empty())).auto_shrink([false, false]).show(ui, |ui| {
+            scroller::elastic(ui, ("emoji_all", q.is_empty()), egui::ScrollArea::vertical().id_salt(("emoji_all", q.is_empty())).auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
                 let view = ui.clip_rect();
                 let cols = ((ui.available_width() / 42.0) as usize).max(1);
                 let cell = ui.available_width() / cols as f32;
@@ -571,7 +584,7 @@ impl App {
                     }
                     ui.add_space(4.0);
                 }
-            });
+            }));
         });
         // footer: what you're pointing at
         let (foot, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), foot_h), Sense::hover());
@@ -592,9 +605,14 @@ impl App {
         let n = GROUPS.len();
         let w = bar.width() / n as f32;
         if q.is_empty() && current != usize::MAX {
-            let sel_x = self.anim_value(ctx, "emoji_cat_x", current as f32, 0.18);
-            let hl = egui::Rect::from_center_size(egui::pos2(bar.left() + w * (sel_x + 0.5), bar.center().y + 2.0), Vec2::new(34.0, 30.0));
-            ui.painter().rect_filled(hl, 9.0, ACCENT().gamma_multiply(if light() { 0.18 } else { 0.25 }));
+            let hl = egui::Rect::from_center_size(egui::pos2(bar.left() + w * (current as f32 + 0.5), bar.center().y + 2.0), Vec2::new(34.0, 30.0));
+            let tint = ACCENT().gamma_multiply(if light() { 0.18 } else { 0.25 });
+            let (hl, moving) = flow::travel(ctx, egui::Id::unique("emoji_cat"), bar.min, hl, Tuning::new(0.34, 0.78));
+            if style::real_glass() {
+                ui.painter().add(style::selection_glass(hl, 9.0, tint, moving));
+            } else {
+                ui.painter().rect_filled(hl, 9.0, tint);
+            }
         }
         for (i, (icon, _)) in GROUPS.iter().enumerate() {
             let r = egui::Rect::from_min_size(egui::pos2(bar.left() + w * i as f32, bar.top() + 2.0), Vec2::new(w, bar_h - 2.0));
@@ -620,10 +638,32 @@ impl App {
                 self.picker = None;
                 return;
             }
-            self.composer.push_str(&e);
+            self.insert_at_caret(ctx, &e);
             self.add_recent_emoji(&e);
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("composer")));
         }
+    }
+
+    /// Puts `what` where the caret is in the message box (or over the selected text).
+    fn insert_at_caret(&mut self, ctx: &egui::Context, what: &str) {
+        let id = egui::Id::unique("composer");
+        let n = self.composer.chars().count();
+        let mut st = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+        let (a, b) = match st.cursor.char_range() {
+            Some(r) => {
+                let (x, y) = (r.primary.index.0.min(n), r.secondary.index.0.min(n));
+                (x.min(y), x.max(y))
+            }
+            None => (n, n),
+        };
+        let byte = |i: usize| self.composer.char_indices().nth(i).map(|(b, _)| b).unwrap_or(self.composer.len());
+        let range = byte(a)..byte(b);
+        self.composer.replace_range(range, what);
+        #[cfg(feature = "demo")]
+        eprintln!("COMPOSER {:?}", self.composer);
+        let caret = egui::text::CCursor::new(a + what.chars().count());
+        st.cursor.set_char_range(Some(egui::text::CCursorRange::one(caret)));
+        st.store(ctx, id);
     }
 
     fn sticker_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, chat: &str) {
@@ -646,7 +686,7 @@ impl App {
         let jump = self.sticker_jump.take();
         let mut in_view: Option<String> = None;
         ui.allocate_ui(Vec2::new(ui.available_width(), body_h), |ui| {
-            egui::ScrollArea::vertical().id_salt("sticker_grid").auto_shrink([false, false]).show(ui, |ui| {
+            scroller::elastic(ui, "sticker_grid", egui::ScrollArea::vertical().id_salt("sticker_grid").auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
                 let view = ui.clip_rect();
                 let mut section = |ui: &mut egui::Ui, key: &str, glyph: &str, title: &str, extra: Option<&mut dyn FnMut(&mut egui::Ui)>| {
                     let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
@@ -710,7 +750,7 @@ impl App {
                     self.pack_grid(ui, ctx, items, chat, &mut action);
                 }
                 ui.add_space(8.0);
-            });
+            }));
         });
         // bottom bar: jump to a section, make a sticker, import packs
         let (bar, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), bar_h), Sense::hover());
@@ -915,19 +955,31 @@ impl App {
     pub(super) fn recording_bar(&mut self, ui: &mut egui::Ui, chat: &str) {
         let Some(rec) = &self.recorder else { return };
         let secs = rec.elapsed().as_secs();
-        let level = rec.level.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0;
+        let levels = rec.levels.clone();
         let mut action = 0; // 1 cancel, 2 send
         ui.horizontal(|ui| {
             if ui.add(egui::Button::new(RichText::new("\u{E4A6}").size(20.0)).frame(false)).on_hover_text("Cancel").clicked() {
                 action = 1;
             }
-            let blink = (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
-            ui.label(RichText::new("●").color(if blink { Color32::from_rgb(0xea, 0x00, 0x38) } else { HEADER() }));
+            // breathes like the light of a recorder
+            let k = 0.55 + 0.45 * (ui.input(|i| i.time) * 3.2).cos() as f32;
+            ui.label(RichText::new("●").color(Color32::from_rgb(0xea, 0x00, 0x38).gamma_multiply(k)));
             ui.label(RichText::new(format!("{}:{:02}", secs / 60, secs % 60)).size(16.0).color(TEXT()));
             let w = (ui.available_width() - 60.0).max(40.0);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 6.0), Sense::hover());
-            ui.painter().rect_filled(r, 3.0, SELECTED());
-            ui.painter().rect_filled(egui::Rect::from_min_size(r.min, Vec2::new(r.width() * level, r.height())), 3.0, ACCENT());
+            // what the microphone hears, running in from the right
+            let (r, _) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::hover());
+            let levels = levels.lock();
+            const STEP: f32 = 5.0;
+            let n = levels.len();
+            let run = motion::go(ui.ctx(), egui::Id::unique("rec_run"), n as f32, Tuning::new(0.18, 1.0)).0;
+            let p = ui.painter().with_clip_rect(r);
+            for i in (n.saturating_sub((w / STEP) as usize + 2))..n {
+                let x = r.right() - 2.0 - (run - i as f32) * STEP;
+                let fade = ((x - r.left()) / 60.0).clamp(0.0, 1.0);
+                let h = 3.0 + levels[i] * (r.height() - 4.0);
+                p.rect_filled(egui::Rect::from_center_size(egui::pos2(x, r.center().y), Vec2::new(3.0, h)), 1.5, ACCENT().gamma_multiply(fade));
+            }
+            drop(levels);
             let (r, b) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
             ui.painter().circle_filled(r.center(), 16.0, ACCENT());
             let o = r.center();
@@ -940,7 +992,7 @@ impl App {
                 action = 2;
             }
         });
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
+        ui.ctx().request_repaint();
         match action {
             1 => self.recorder = None,
             2 => {
@@ -958,7 +1010,73 @@ impl App {
         }
     }
 
+    /// Plays a voice message from `frac` of the way (read and decoded on a thread of its own:
+    /// long ones take a moment).
+    fn play_voice(&mut self, ctx: &egui::Context, id: &str, path: &str, frac: f32) {
+        if let Some((i, f, _)) = &mut self.voice_load
+            && i == id
+        {
+            *f = frac;
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, ctx) = (path.to_string(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(std::fs::read(p).ok().and_then(|b| voice::decode_ogg(&b).ok()));
+            ctx.request_repaint();
+        });
+        self.voice_load = Some((id.to_string(), frac, rx));
+    }
+
+    /// The real sound of voice message `m` as bars; None while it's being worked out.
+    fn voice_wave(&mut self, ctx: &egui::Context, m: &MsgRow) -> Option<(Arc<Vec<f32>>, Moment)> {
+        while let Ok((id, from_file, wave)) = self.wave_rx.1.try_recv() {
+            // the sender's wave never replaces the one from the sound itself
+            if from_file || !self.waves.get(&id).is_some_and(|w| w.1.is_some()) {
+                self.waves.insert(id, (from_file, Some((Arc::new(wave), Moment::now()))));
+            }
+        }
+        let have = self.waves.get(&m.id);
+        if have.is_none_or(|w| !w.0 && m.media_path.is_some()) {
+            let shown = have.and_then(|w| w.1.clone());
+            let from_file = m.media_path.is_some();
+            let sent: Option<Vec<u8>> = self.db.query_row("SELECT media FROM messages WHERE chat = ?1 AND id = ?2", [&m.chat, &m.id], |r| r.get(0)).ok().flatten();
+            let (tx, id, path, ctx) = (self.wave_rx.0.clone(), m.id.clone(), m.media_path.clone(), ctx.clone());
+            decode_pool(move || {
+                let file = path.and_then(|p| std::fs::read(p).ok()).and_then(|b| voice::decode_ogg(&b).ok());
+                let wave = match file {
+                    Some(pcm) => voice::wave(&pcm, WAVE_BARS),
+                    None => voice::wave_from_sender(&sent.and_then(|b| crate::backend::sent_waveform(&b)).unwrap_or_default(), WAVE_BARS),
+                };
+                let _ = tx.send((id, from_file, wave));
+                ctx.request_repaint();
+            });
+            self.waves.insert(m.id.clone(), (from_file, shown));
+        }
+        self.waves.get(&m.id).and_then(|w| w.1.clone())
+    }
+
     pub(super) fn voice_player_ui(&mut self, ui: &mut egui::Ui, m: &MsgRow, actions: &mut Vec<Action>) {
+        // the one you started has been read
+        if self.voice_load.as_ref().is_some_and(|l| l.0 == m.id)
+            && let Ok(pcm) = self.voice_load.as_ref().unwrap().2.try_recv()
+        {
+            let (_, frac, _) = self.voice_load.take().unwrap();
+            match (pcm, &m.media_path) {
+                (Some(pcm), _) => match voice::Player::start(m.id.clone(), pcm, self.repaint_fn()) {
+                    Ok(p) => {
+                        p.set_speed(self.voice_speed);
+                        if frac > 0.0 {
+                            p.seek(frac);
+                        }
+                        self.player = Some(p);
+                    }
+                    Err(e) => self.toast(format!("Playback: {e:#}")),
+                },
+                (None, Some(path)) => actions.push(Action::Open(path.clone())), // not ogg/opus: system player
+                _ => {}
+            }
+        }
         let playing = self.player.as_ref().filter(|p| p.id == m.id);
         let (progress, label, is_playing) = match playing {
             Some(p) => {
@@ -990,16 +1108,8 @@ impl App {
                 if let Some(p) = self.player.as_ref().filter(|p| p.id == m.id) {
                     p.toggle_pause();
                 } else if let Some(path) = &m.media_path {
-                    match std::fs::read(path).map_err(anyhow::Error::from).and_then(|b| voice::decode_ogg(&b)) {
-                        Ok(pcm) => match voice::Player::start(m.id.clone(), pcm, self.repaint_fn()) {
-                            Ok(p) => {
-                                p.set_speed(self.voice_speed);
-                                self.player = Some(p);
-                            }
-                            Err(e) => self.toast(format!("Playback: {e:#}")),
-                        },
-                        Err(_) => actions.push(Action::Open(path.clone())), // not ogg/opus: system player
-                    }
+                    let ctx = ui.ctx().clone();
+                    self.play_voice(&ctx, &m.id, path, 0.0);
                 } else if m.has_media {
                     actions.push(Action::Download(m.id.clone(), false, true));
                 }
@@ -1014,24 +1124,35 @@ impl App {
             {
                 let frac = ((pt.x - bar.left()) / w).clamp(0.0, 1.0);
                 progress = frac;
-                if self.player.as_ref().is_none_or(|p| p.id != m.id)
-                    && let Some(path) = &m.media_path
-                    && let Ok(pcm) = std::fs::read(path).map_err(anyhow::Error::from).and_then(|b| voice::decode_ogg(&b))
-                    && let Ok(p) = voice::Player::start(m.id.clone(), pcm, self.repaint_fn())
-                {
-                    p.set_speed(self.voice_speed);
-                    self.player = Some(p);
-                }
                 if let Some(p) = self.player.as_ref().filter(|p| p.id == m.id) {
                     p.seek(frac);
+                } else if let Some(path) = &m.media_path {
+                    let ctx = ui.ctx().clone();
+                    self.play_voice(&ctx, &m.id, path, frac);
                 }
             }
-            let n = 36;
-            for i in 0..n {
-                let x = bar.left() + i as f32 * (w / n as f32) + 1.5;
-                let hgt = 4.0 + ((i * 7919 + m.id.len() * 31) % 13) as f32 * 1.3;
-                let col = if (i as f32 / n as f32) < progress { READ_BLUE() } else { MUTED() };
-                ui.painter().line_segment([egui::pos2(x, bar.center().y - hgt / 2.0), egui::pos2(x, bar.center().y + hgt / 2.0)], Stroke::new(2.5, col));
+            let ctx = ui.ctx().clone();
+            let wave = self.voice_wave(&ctx, m);
+            // the sound card reports where it is a few times a second: glide in between
+            let progress = if playing_here { motion::go(&ctx, egui::Id::unique(("voice_at", &m.id)), progress, Tuning::new(0.14, 1.0)).0 } else { progress };
+            let step = w / WAVE_BARS as f32;
+            let head = progress * WAVE_BARS as f32;
+            for i in 0..WAVE_BARS {
+                let x = bar.left() + (i as f32 + 0.5) * step;
+                let mut h = 0.0;
+                if let Some((heights, since)) = &wave {
+                    // the bars rise one after the other when the wave is known
+                    let t = since.secs() - i as f32 * 0.006;
+                    h = heights[i] * motion::curve(t, Tuning::new(0.40, 0.70));
+                    if since.secs() < 1.4 {
+                        ctx.request_repaint();
+                    }
+                }
+                let done = (head - i as f32).clamp(0.0, 1.0);
+                // the sound you're hearing right now stands out a little
+                let near = if is_playing { (1.0 - (head - i as f32 - 0.5).abs() / 1.8).max(0.0) } else { 0.0 };
+                let size = Vec2::new(2.4 + 0.5 * near, 2.6 + h * (bar.height() - 3.0) * (0.92 + 0.16 * near));
+                ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(x, bar.center().y), size), size.x / 2.0, MUTED().lerp_to_gamma(READ_BLUE(), done));
             }
             ui.label(RichText::new(label).small().color(MUTED()));
             // playback speed (1× → 1.5× → 2×), like WhatsApp
@@ -1049,8 +1170,9 @@ impl App {
                 }
             }
         });
+        self.transcript_ui(ui, m);
         if is_playing {
-            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            ui.ctx().request_repaint();
         }
     }
 }
@@ -1091,8 +1213,33 @@ pub(crate) fn link_target(w: &str) -> Option<String> {
 
 /// Message text → layout job with WhatsApp formatting and blue, underlined links.
 /// Returns the char ranges of links (for hit-testing) and their targets.
-pub(crate) fn rich_job(text: &str, size: f32, color: Color32, wrap: f32) -> (egui::text::LayoutJob, Vec<(std::ops::Range<usize>, String)>) {
+pub(crate) struct RichJob {
+    pub job: egui::text::LayoutJob,
+    /// char range → address
+    pub links: Vec<(std::ops::Range<usize>, String)>,
+    /// char index → emoji, to be painted in colour with `App::paint_emoji`
+    pub emoji: Vec<(usize, String)>,
+}
+
+/// Adds an emoji that takes up exactly `esz` points of width, whatever the font has for it (some
+/// have a narrow glyph, a box, or several glyphs for one emoji: pictures then overlapped).
+/// The real characters stay in the text, invisible, so selecting and copying works.
+pub(super) fn append_emoji(ui: &egui::Ui, job: &mut egui::text::LayoutJob, e: &str, base: &egui::text::TextFormat, esz: f32) {
+    // measured as it will be laid out, all its characters together, then scaled to fit
+    let size = |text: &str| ui.painter().layout_no_wrap(text.to_string(), base.font_id.clone(), Color32::TRANSPARENT).size();
+    let adv = size(e).x;
+    let mut f = egui::text::TextFormat { color: Color32::TRANSPARENT, line_height: Some(size("x").y.max(esz)), ..base.clone() };
+    f.underline = Stroke::NONE;
+    f.italics = false;
+    if adv > 0.5 {
+        f.font_id.size = base.font_id.size * esz / adv;
+    }
+    job.append(e, 0.0, f);
+}
+
+pub(crate) fn rich_job(ui: &egui::Ui, text: &str, size: f32, esz: f32, color: Color32, wrap: f32) -> RichJob {
     use egui::text::{LayoutJob, TextFormat};
+    let mut emoji: Vec<(usize, String)> = vec![];
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let mut links = vec![];
@@ -1143,9 +1290,28 @@ pub(crate) fn rich_job(text: &str, size: f32, color: Color32, wrap: f32) -> (egu
                 }
             }
         }
-        job.append(shown, 0.0, fmt);
-        chars_so_far += shown.chars().count();
+        if shown.chars().any(|c| (c as u32) >= 0x2190) {
+            let mut run = String::new();
+            for g in shown.graphemes(true) {
+                if maybe_emoji(g) {
+                    if !run.is_empty() {
+                        job.append(&std::mem::take(&mut run), 0.0, fmt.clone());
+                    }
+                    emoji.push((chars_so_far, g.to_string()));
+                    append_emoji(ui, &mut job, g, &fmt, esz);
+                } else {
+                    run.push_str(g);
+                }
+                chars_so_far += g.chars().count();
+            }
+            if !run.is_empty() {
+                job.append(&run, 0.0, fmt);
+            }
+        } else {
+            job.append(shown, 0.0, fmt);
+            chars_so_far += shown.chars().count();
+        }
         i += end;
     }
-    (job, links)
+    RichJob { job, links, emoji }
 }

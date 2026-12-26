@@ -7,6 +7,8 @@
 
 pub mod app_data;
 pub mod audio;
+#[cfg(feature = "voip-mlow")]
+mod conceal;
 pub mod demux;
 pub mod driver;
 pub mod e2e_srtp;
@@ -50,6 +52,7 @@ pub use driver::{
     VideoControlSender, run_call, video_control_channel,
 };
 pub use engine::{
+    OPUS_DECODER, OpusDecode,
     CallConfig, CallEngine, CallEvent, DirectPeer, EngineError, GroupControlKind,
     GroupEngineConfig, Input, Millis, NEVER, Output, SetupError, TxIdSource,
 };

@@ -41,6 +41,7 @@ struct Particle {
 #[derive(Default)]
 pub(crate) struct Fx {
     particles: Vec<Particle>,
+    at: f64,
 }
 
 /// Animations turned off (for helpers that don't have the App).
@@ -70,20 +71,20 @@ impl App {
         }
     }
 
-    /// 0..1 eased progress of a boolean transition.
+    /// A value that glides to `target` on a spring.
     pub(super) fn anim_value(&self, ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, target: f32, secs: f32) -> f32 {
-        ctx.animate_value_with_time(egui::Id::unique(id), target, self.anim_secs(secs))
+        motion::go(ctx, egui::Id::unique(id), target, Tuning::new(secs * 1.4, 0.84)).0
     }
 
+    /// 0..1, fading with `on`.
     pub(super) fn anim_bool(&self, ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool, secs: f32) -> f32 {
-        let t = ctx.animate_bool_with_time(egui::Id::unique(id), on, self.anim_secs(secs));
-        ease(t)
+        flow::on(ctx, egui::Id::unique(id), on, secs)
     }
 
-    /// Hover highlight: fades in, disappears at once (no trails while scrolling).
+    /// Hover highlight: fades in and out, but leaves no trail while a list scrolls by.
     pub(super) fn anim_hover(&self, ctx: &egui::Context, id: impl std::hash::Hash + std::fmt::Debug, on: bool) -> f32 {
-        let t = ctx.animate_bool_with_time(egui::Id::unique(id), on, if on { self.anim_secs(0.1) } else { 0.0 });
-        ease(t)
+        let scrolling = self.wheel_pending != Vec2::ZERO;
+        flow::on(ctx, egui::Id::unique(id), on, if !on && scrolling { 0.0 } else { 0.1 })
     }
 
     fn particles_on(&self) -> bool {
@@ -115,7 +116,10 @@ impl App {
         if self.fx.particles.is_empty() {
             return;
         }
-        let dt = ctx.input(|i| i.stable_dt).min(0.05);
+        // (another pass of the same frame must not move them twice)
+        let at = motion::now();
+        let dt = if self.fx.at == at { 0.0 } else { ctx.input(|i| i.stable_dt).min(0.05) };
+        self.fx.at = at;
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("litewa_fx")));
         self.fx.particles.retain_mut(|p| {
             p.life += dt;
@@ -369,7 +373,7 @@ pub(super) fn shimmer(ui: &egui::Ui, rect: egui::Rect, radius: f32) {
             p.rect_filled(r, 0.0, Color32::WHITE.gamma_multiply(a));
         }
     }
-    ui.ctx().request_repaint_after(Duration::from_millis(33));
+    ui.ctx().request_repaint();
 }
 
 /// Three bouncing dots (typing indicator).
@@ -380,7 +384,7 @@ pub(super) fn typing_dots(ui: &egui::Ui, left_center: egui::Pos2, color: Color32
         let y = -ph.sin().max(0.0) * 3.5;
         ui.painter().circle_filled(left_center + Vec2::new(4.0 + i as f32 * 8.0, y), 2.6, color);
     }
-    ui.ctx().request_repaint_after(Duration::from_millis(33));
+    ui.ctx().request_repaint();
     26.0
 }
 
@@ -411,18 +415,16 @@ impl App {
         // things already there when the app starts or a chat opens don't pop, only changes do
         let quiet = self.chat_opened.elapsed().as_secs_f32() < 0.6;
         let t = *self.pops.entry(k).or_insert_with(|| {
-            let now = std::time::Instant::now();
-            if quiet { now.checked_sub(std::time::Duration::from_secs(5)).unwrap_or(now) } else { now }
+            let now = Moment::now();
+            if quiet { Moment::past() } else { now }
         });
-        let secs = self.anim_secs(secs);
-        if secs <= 0.0 {
+        // it swells past its size and settles, like a drop
+        let (tuning, t) = (Tuning::new(secs * 1.25, 0.55), t.secs());
+        if t > secs * 5.0 {
             return 1.0;
         }
-        let x = t.elapsed().as_secs_f32() / secs;
-        if x < 1.0 {
-            ctx.request_repaint();
-        }
-        ease_back(x)
+        ctx.request_repaint();
+        motion::curve(t, tuning)
     }
 }
 
@@ -460,7 +462,7 @@ impl App {
             self.look_captured = false;
             if let Some((s, t)) = self.pending_look.take() {
                 self.apply_look(ctx, s, t);
-                self.look_fade = Some(std::time::Instant::now());
+                self.look_fade = Some(Moment::now());
             }
         }
     }
@@ -483,42 +485,6 @@ impl App {
                 top.add(super::liquid::fade_overlay(screen, 1.0 - ease(k)));
                 ctx.request_repaint();
             }
-        }
-    }
-
-    /// Context menus, dropdowns and other popups unfold from their corner as they open.
-    pub(super) fn unfold_popups(&mut self, ctx: &egui::Context) {
-        if self.anim == AnimLevel::Off {
-            return;
-        }
-        let now = ctx.input(|i| i.time);
-        let secs = self.anim_secs(0.2) as f64;
-        let layers = ctx.memory(|m| m.areas().visible_layer_ids());
-        for l in layers {
-            if l.order != egui::Order::Foreground {
-                continue;
-            }
-            let Some(st) = egui::AreaState::load(ctx, l.id) else { continue };
-            let Some(t0) = st.last_became_visible_at else { continue };
-            let age = now - t0;
-            let ours = self.unfolding.contains(&l);
-            // leave layers that something else is moving (flying bubbles…) alone
-            if !ours && ctx.layer_transform_to_global(l).is_some() {
-                continue;
-            }
-            if age >= secs || st.size.is_none() {
-                if ours {
-                    ctx.set_transform_layer(l, egui::emath::TSTransform::IDENTITY);
-                    self.unfolding.remove(&l);
-                }
-                continue;
-            }
-            let k = ease((age / secs) as f32);
-            let s = 0.97 + 0.03 * k;
-            let pivot = st.rect().left_top().to_vec2();
-            ctx.set_transform_layer(l, egui::emath::TSTransform::new(pivot * (1.0 - s) + egui::vec2(0.0, -3.0 * (1.0 - k)), s));
-            self.unfolding.insert(l);
-            ctx.request_repaint();
         }
     }
 }

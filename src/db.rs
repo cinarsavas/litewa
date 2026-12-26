@@ -1005,8 +1005,10 @@ pub fn starred_messages(conn: &Connection) -> Result<Vec<MsgRow>> {
 /// Image messages of a chat in order (for the viewer's next/previous).
 pub fn chat_images(conn: &Connection, chat: &str) -> Result<Vec<(String, Option<String>)>> {
     let mut st = conn.prepare_cached("SELECT id, media_path FROM messages WHERE chat = ?1 AND kind = 'image' ORDER BY ts, rowid")?;
+    // (the viewer looks whether the file is still there: asking for thousands of them here took
+    // longer than the photo took to open)
     let rows = st.query_map(params![chat], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?)))?.collect::<Result<Vec<_>, _>>()?;
-    Ok(rows.into_iter().map(|(i, p)| (i, p.filter(|p| std::path::Path::new(p).exists()))).collect())
+    Ok(rows)
 }
 
 /// Saved-contact flag + numbers, for the attach → Contact picker: (jid, display name)

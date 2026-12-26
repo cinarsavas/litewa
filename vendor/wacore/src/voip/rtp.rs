@@ -12,6 +12,9 @@ pub const RTP_PAYLOAD_TYPE_WHATSAPP_AUDIO: u8 = 120;
 pub const RTP_PAYLOAD_TYPE_MLOW: u8 = RTP_PAYLOAD_TYPE_WHATSAPP_AUDIO;
 /// MLOW SplitRed redundancy payload type (`mlow-red-1`).
 pub const RTP_PAYLOAD_TYPE_MLOW_RED: u8 = 121;
+/// MLOW on a payload type of its own (`mlow-1`): a WhatsApp peer moves its voice here in video
+/// calls, because a video offer announces `enable_mlow_separate_pt_tx` (capability 38).
+pub const RTP_PAYLOAD_TYPE_MLOW_SEPARATE: u8 = 122;
 /// H.264 video payload type used by captured Android video RTP.
 pub const RTP_PAYLOAD_TYPE_H264: u8 = 97;
 /// RTC app-data stream carrying reactions and future in-call controls.
@@ -87,7 +90,10 @@ pub const OPUS_PRIMING_FRAME_2: [u8; 5] = [0x90, 0xb8, 0x14, 0x14, 0xc4];
 pub fn is_whatsapp_opus_rtp_payload(payload_type: u8) -> bool {
     matches!(
         payload_type,
-        RTP_PAYLOAD_TYPE_OPUS | RTP_PAYLOAD_TYPE_MLOW | RTP_PAYLOAD_TYPE_MLOW_RED
+        RTP_PAYLOAD_TYPE_OPUS
+            | RTP_PAYLOAD_TYPE_MLOW
+            | RTP_PAYLOAD_TYPE_MLOW_RED
+            | RTP_PAYLOAD_TYPE_MLOW_SEPARATE
     )
 }
 
@@ -223,6 +229,89 @@ pub fn rtp_extension_profile_and_data(data: &[u8]) -> Option<(Option<u16>, &[u8]
         ])),
         data.get(data_start..data_end)?,
     ))
+}
+
+// (LiteWA: from whatsapp-rust #1720)
+/// RFC 8285's one-byte header extension profile. WhatsApp's own stack registers its one-byte
+/// element parser under this profile as well as under [`WHATSAPP_RTP_EXTENSION_PROFILE`].
+pub const RFC8285_ONE_BYTE_EXTENSION_PROFILE: u16 = 0xbede;
+
+/// One-byte extension element of WhatsApp's audio piggyback (`AP` in its extender table).
+///
+/// Two bytes, big-endian: how many bytes at the start of the RTP payload are the packet's own
+/// media. Whatever follows them is a complete audio RTP packet -- header, payload, no tag -- that
+/// the sender's audio stream handed to this packet instead of sending it on its own. A WhatsApp
+/// client does this in video calls: its video encoder takes the next queued audio packet onto each
+/// video and video-FEC packet, and only audio that finds no carrier within a timeout goes out alone.
+/// The receiver splits it back off after the outer packet authenticates and decrypts, which is why
+/// the audio packet inside carries no SRTP of its own.
+pub const WHATSAPP_RTP_EXTENSION_AUDIO_PIGGYBACK_ID: u8 = 7;
+
+/// The payload offset at which a piggybacked audio packet starts, as the packet's header states it.
+///
+/// `None` when the packet has no audio piggyback element. The header is in the clear, so this can
+/// be read before decryption, but the offset only means something for an authenticated packet.
+/// A truncated element ends the scan, and the reserved id 15 stops it as RFC 8285 says.
+pub fn parse_whatsapp_audio_piggyback_offset(data: &[u8]) -> Option<usize> {
+    let (Some(profile), mut extension) = rtp_extension_profile_and_data(data)? else {
+        return None;
+    };
+    if profile != WHATSAPP_RTP_EXTENSION_PROFILE && profile != RFC8285_ONE_BYTE_EXTENSION_PROFILE {
+        return None;
+    }
+    while let Some((&header, rest)) = extension.split_first() {
+        extension = rest;
+        let id = header >> 4;
+        if id == 0 {
+            continue;
+        }
+        if id == 15 {
+            break;
+        }
+        let len = usize::from(header & 0x0f) + 1;
+        let Some((value, rest)) = extension.split_at_checked(len) else {
+            break;
+        };
+        extension = rest;
+        if id == WHATSAPP_RTP_EXTENSION_AUDIO_PIGGYBACK_ID && len == 2 {
+            return Some(usize::from(u16::from_be_bytes([value[0], value[1]])));
+        }
+    }
+    None
+}
+
+/// Split a piggybacked audio packet off the decrypted `payload` of `packet`.
+///
+/// On return `payload` holds the packet's own media only, and the audio packet comes back whole.
+/// Mirrors the receiver in WhatsApp's own stack: an offset of zero, or one that leaves no audio
+/// behind it, is not a piggyback and leaves the payload alone; RTP padding, when the outer packet
+/// has the P bit, belongs to the media part and is removed from its end.
+pub fn split_whatsapp_audio_piggyback(packet: &[u8], payload: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let offset = parse_whatsapp_audio_piggyback_offset(packet)?;
+    if offset == 0 || offset >= payload.len() {
+        return None;
+    }
+    let audio = payload.split_off(offset);
+    let padded = packet.first().is_some_and(|byte| byte & 0x20 != 0);
+    if padded && let Some(&padding) = payload.last() {
+        let padding = usize::from(padding);
+        if padding <= payload.len() {
+            payload.truncate(payload.len() - padding);
+        }
+    }
+    Some(audio)
+}
+
+/// The payload of a plain (unprotected) RTP packet: after the fixed header, CSRCs and extension
+/// block, and without RTP padding. `None` for a packet with no payload left.
+pub fn plain_rtp_payload(packet: &[u8]) -> Option<&[u8]> {
+    let header_len = rtp_header_byte_length(packet)?;
+    let mut payload = packet.get(header_len..)?;
+    if packet[0] & 0x20 != 0 {
+        let padding = usize::from(*payload.last()?);
+        payload = payload.get(..payload.len().checked_sub(padding)?)?;
+    }
+    (!payload.is_empty()).then_some(payload)
 }
 
 /// Decode the exact WhatsApp video extension set. Other 0xdebe layouts, including audio

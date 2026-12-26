@@ -426,6 +426,9 @@ impl Client {
         let participant = attrs.optional_jid("participant");
         // participant_pn -> sender_alt so the LID-PN cache warms from receipts too.
         let participant_pn = attrs.optional_jid("participant_pn");
+        // LiteWA: when our own phone reads a direct chat, `from` is ourselves and this is the
+        // chat it read. Upstream drops it, so the app couldn't tell which chat was read.
+        let recipient = attrs.optional_jid("recipient");
         // Present when this receipt was drained from the offline queue on reconnect.
         let offline = attrs.optional_string("offline").is_some();
         let stanza_ts = attrs
@@ -519,6 +522,7 @@ impl Client {
                 chat: from,
                 sender: default_sender,
                 sender_alt: participant_pn,
+                recipient,
                 ..Default::default()
             })
             .timestamp(stanza_ts)
@@ -2020,6 +2024,33 @@ mod tests {
         let collector = Arc::new(TestEventCollector::default());
         client.subscribe_handler(collector.clone()).detach();
         (client, collector)
+    }
+
+    /// LiteWA: a direct chat read on our own phone. `from` is ourselves, `recipient` the chat.
+    #[tokio::test]
+    async fn own_read_receipt_names_the_chat_that_was_read() {
+        let (client, collector) = setup_client_with_collector().await;
+        for kind in ["read", "read-self"] {
+            let node = node_to_arc(
+                NodeBuilder::new("receipt")
+                    .attr("from", "100000000000001@lid")
+                    .attr("recipient", "300000000000003@lid")
+                    .attr("id", "3EB0AABBCCDD")
+                    .attr("type", kind)
+                    .build(),
+            );
+            client.handle_receipt(node).await;
+        }
+        let events = collector.events();
+        let got: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &**e {
+                Event::Receipt(r) => Some((r.r#type.clone(), r.source.recipient.as_ref().map(|j| j.to_string()))),
+                _ => None,
+            })
+            .collect();
+        let chat = Some("300000000000003@lid".to_string());
+        assert_eq!(got, vec![(ReceiptType::Read, chat.clone()), (ReceiptType::ReadSelf, chat)]);
     }
 
     /// Verify that enc_rekey_retry receipt is dispatched as a Receipt event

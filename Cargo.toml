@@ -1,6 +1,6 @@
 [package]
 name = "litewa"
-version = "0.7.6"
+version = "0.10.1"
 edition = "2024"
 description = "Lightweight native WhatsApp desktop client (egui + whatsapp-rust)"
 license = "MIT"
@@ -26,6 +26,8 @@ rusqlite = { version = "=0.39", features = ["bundled"] }
 
 notify-rust = "4"
 cpal = "0.18"
+sonora = "0.3" # WebRTC's echo canceller (AEC3) in pure Rust
+nnnoiseless = { version = "0.5", default-features = false } # RNNoise in pure Rust: call noise suppression
 opus-pure = "0.2"
 openh264 = "0.9"
 twemoji-assets = { version = "1.5", default-features = false, features = ["png"] }
@@ -42,7 +44,7 @@ serde_json = "1"
 ab_glyph = "0.2"
 epaint_default_fonts = "0.37"
 async-channel = "2"
-ureq = "3"
+ureq = { version = "3", features = ["platform-verifier"] }
 tray-icon = "0.26"
 rfd = "0.18"
 open = "5"
@@ -60,6 +62,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 spellbook = "0.4"
 flate2 = "1"
+# Claude (optional, off by default): summaries and translation
+anthropic = { version = "0.5", default-features = false, features = ["rustls"] }
 
 
 
@@ -67,10 +71,16 @@ flate2 = "1"
 # recompiles (unoptimized) on each change. `cargo run` is what you want while hacking.
 [target.'cfg(windows)'.dependencies]
 global-hotkey = "0.7"
+windows-capture = "2.0" # screen sharing (Windows Graphics Capture)
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Wdk_Graphics_Direct3D"] } # the API key is stored encrypted
 nokhwa = { version = "0.10", features = ["input-msmf"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nokhwa = { version = "0.10", features = ["input-v4l"] }
+
+[features]
+# scripted input for trying out the UI (src/ui/demo.rs); never in releases
+demo = []
 
 [profile.dev]
 debug = "line-tables-only"
@@ -107,8 +117,11 @@ winresource = "0.1"
 opt-level = 3
 
 # whatsapp-rust 0.7.0 with two small LiteWA additions (app-state hook for favourite stickers,
-# re-sync of the regular_low collection): see vendor/whatsapp-rust/src/lib.rs, client/app_state.rs
+# re-sync of the regular_low collection) and the chat in our own phone's read receipts: see vendor/whatsapp-rust/src/lib.rs, client/app_state.rs
 [patch.crates-io]
 whatsapp-rust = { path = "vendor/whatsapp-rust" }
 # wacore 0.7.0 + one LiteWA hook: favourite stickers inside a too-old app-state snapshot
 wacore = { path = "vendor/wacore" }
+
+[dev-dependencies]
+anthropic = { version = "0.5", default-features = false, features = ["rustls", "test-util"] }

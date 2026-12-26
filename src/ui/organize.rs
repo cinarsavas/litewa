@@ -36,7 +36,7 @@ pub(crate) struct Organize {
     pub scheduled_open: bool,
     pub remind: Option<(String, String, String)>, // chat, msg id, text
     pub due: Vec<(String, String, String)>,
-    pub last_tick: Instant,
+    pub last_tick: Moment,
     pub qr_key: String,
     pub qr_text: String,
 }
@@ -53,7 +53,7 @@ impl Organize {
             scheduled_open: false,
             remind: None,
             due: vec![],
-            last_tick: Instant::now(),
+            last_tick: Moment::now(),
             qr_key: String::new(),
             qr_text: String::new(),
         }
@@ -82,7 +82,7 @@ impl App {
         if self.org.last_tick.elapsed() < Duration::from_secs(1) {
             return;
         }
-        self.org.last_tick = Instant::now();
+        self.org.last_tick = Moment::now();
         let t = now();
         for (id, chat, text, at) in dx::scheduled(&self.db, None) {
             if at <= t {
@@ -120,7 +120,6 @@ impl App {
                 self.show_archived = false;
             }
             r.context_menu(|ui| {
-                ui.set_min_width(180.0);
                 if menu_item(ui, icons::PENCIL_SIMPLE, "Rename", false) {
                     self.org.rename = Some((f.clone(), f.clone()));
                     ui.close();
@@ -219,7 +218,7 @@ impl App {
             out = Some(hits[0].1.clone());
         }
         egui::Area::new(egui::Id::unique("quick_replies")).order(egui::Order::Foreground).fixed_pos(anchor.left_top() - Vec2::new(0.0, 8.0 + 40.0 * hits.len().min(6) as f32)).show(ui.ctx(), |ui| {
-            super::style::card_frame(ui.global_style().visuals.window_fill).inner_margin(Margin::same(6)).show(ui, |ui| {
+            super::style::card_frame(ui.global_style().visuals.window_fill).fill(super::style::popup_fill()).inner_margin(Margin::same(6)).show(ui, |ui| {
                 ui.set_width(anchor.width().min(420.0));
                 for (k, v) in hits.iter().take(6) {
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());

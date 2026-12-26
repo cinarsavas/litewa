@@ -4,8 +4,8 @@ use bytes::Bytes;
 use wacore_binary::Jid;
 
 use super::rtp::{
-    RTP_PAYLOAD_TYPE_MLOW, RTP_PAYLOAD_TYPE_MLOW_RED, RTP_PAYLOAD_TYPE_OPUS,
-    RTP_PAYLOAD_TYPE_WHATSAPP_AUDIO,
+    RTP_PAYLOAD_TYPE_MLOW, RTP_PAYLOAD_TYPE_MLOW_RED, RTP_PAYLOAD_TYPE_MLOW_SEPARATE,
+    RTP_PAYLOAD_TYPE_OPUS, RTP_PAYLOAD_TYPE_WHATSAPP_AUDIO,
 };
 
 /// Codec carried inside WhatsApp's audio RTP payload.
@@ -133,7 +133,8 @@ impl AudioFormat {
     pub const fn accepts_rtp_payload_type(self, payload_type: u8) -> bool {
         payload_type == self.rtp_payload_type
             || matches!(self.rtp_profile, AudioRtpProfile::Mlow)
-                && payload_type == RTP_PAYLOAD_TYPE_MLOW_RED
+                && (payload_type == RTP_PAYLOAD_TYPE_MLOW_RED
+                    || payload_type == RTP_PAYLOAD_TYPE_MLOW_SEPARATE)
     }
 
     /// Identify the actual inbound codec after the negotiated RTP profile is known.

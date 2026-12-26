@@ -2015,4 +2015,10 @@ impl Client {
     pub(crate) fn update_server_time_offset(&self, node: &wacore_binary::NodeRef<'_>) {
         self.unified_session.update_server_time_offset(node);
     }
+
+    /// How far WhatsApp's clock is ahead of this computer's, in milliseconds (measured at
+    /// login and on every keepalive ping, so it follows changes to the PC clock). 0 = unknown.
+    pub fn server_time_offset_ms(&self) -> i64 {
+        self.unified_session.server_time_offset_ms()
+    }
 }

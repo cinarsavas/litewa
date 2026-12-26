@@ -23,7 +23,7 @@ impl App {
             Some(t) => t.elapsed() > Duration::from_secs(3 * 3600),
         };
         if due {
-            self.update_checked = Some(Instant::now());
+            self.update_checked = Some(Moment::now());
             self.check_updates(ctx);
         }
         // automatic: a new version downloads by itself and swaps in (it's used from the next
@@ -86,9 +86,9 @@ impl App {
             && !notes.trim().is_empty()
         {
             egui::CollapsingHeader::new("What's new").id_salt("upd_notes").show(ui, |ui| {
-                egui::ScrollArea::vertical().id_salt("upd_notes_scroll").max_height(220.0).show(ui, |ui| {
+                scroller::elastic(ui, "upd_notes_scroll", egui::ScrollArea::vertical().id_salt("upd_notes_scroll").max_height(220.0), |area, ui| area.show(ui, |ui| {
                     ui.label(RichText::new(notes.replace("**", "").replace("### ", "").replace("## ", "")).size(12.5).color(TEXT()));
-                });
+                }));
             });
         }
         ui.horizontal(|ui| {

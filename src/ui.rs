@@ -5,6 +5,9 @@ mod attach;
 mod apptools;
 mod anim;
 mod input;
+mod motion;
+mod flow;
+mod scroller;
 mod bgsearch;
 mod style;
 mod liquid;
@@ -22,6 +25,9 @@ mod features;
 mod icons;
 mod widgets;
 mod video_ui;
+#[cfg(feature = "demo")]
+mod demo;
+mod ai;
 mod callview;
 mod fx;
 mod msgops;
@@ -64,7 +70,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use motion::{Moment, Spring, Tuning};
+use std::time::Duration;
 use tokio::sync::mpsc::UnboundedSender;
 
 // WhatsApp-dark palette
@@ -268,7 +275,7 @@ pub struct App {
 
     chats: Vec<ChatRow>,
     chats_dirty: bool,
-    chats_loaded_at: Instant,
+    chats_loaded_at: Moment,
     show_archived: bool,
     search: String,
     search_ran: String,
@@ -278,7 +285,7 @@ pub struct App {
     msgs: Vec<MsgRow>,
     msgs_dirty: bool,
     has_more: bool,
-    scroll_to: Option<String>,
+    scroll_to: Option<(String, scroller::Place)>,
     composer: String,
 
     textures: HashMap<String, TextureHandle>,
@@ -290,12 +297,12 @@ pub struct App {
     failed_downloads: HashSet<String>,
     open_after_download: HashSet<String>,
     /// chat -> (when, 'Bora is typing', who (groups), audio)
-    typing: HashMap<String, (Instant, String, Option<String>, bool)>,
+    typing: HashMap<String, (Moment, String, Option<String>, bool)>,
     avatars: HashMap<String, Option<String>>,
     avatar_requested: HashSet<String>,
     call: CallUi,
     muted: bool,
-    toasts: Vec<(String, Instant)>,
+    toasts: Vec<(String, Moment)>,
 
     // v0.3
     tab: Tab,
@@ -311,13 +318,22 @@ pub struct App {
     missed_calls: i64,
     statuses: Vec<db::StatusRow>,
     statuses_dirty: bool,
-    status_view: Option<(String, usize, Instant)>,
+    status_view: Option<(String, usize, Moment)>,
     status_requested: HashSet<String>,
     status_compose: String,
     picker: Option<PickerTab>,
     emoji_search: String,
     /// the emoji button (the picker card opens above it) and the tab used last
     picker_anchor: Option<egui::Rect>,
+    /// top edge of the open picker and the window height it was made for
+    picker_top: Option<(f32, f32)>,
+    /// recent emoji as they were when the picker opened (their order holds still while it's open)
+    emoji_shown: Option<Vec<String>>,
+    /// speed of the smooth wheel scrolling, and when it last moved
+    wheel_vel: Vec2,
+    wheel_at: Moment,
+    /// smallest window size asked for (follows the zoom)
+    min_size_for: f32,
     picker_last: PickerTab,
     /// sticker section to scroll to (footer bar)
     sticker_jump: Option<String>,
@@ -332,6 +348,22 @@ pub struct App {
     player: Option<voice::Player>,
     video_upgrade: bool,
     camera_on: bool,
+    screen_on: bool,
+    /// group call: the others
+    call_people: Vec<crate::backend::CallPerson>,
+    /// the call screen is put aside (small banner instead)
+    call_aside: bool,
+    /// the call bar / camera view: what it last showed (jid, name, status, camera view?), whether
+    /// it's on screen, whether it stands still, and since when our own picture is there
+    call_seen: Option<(String, String, String, bool)>,
+    call_shown: bool,
+    call_at_rest: bool,
+    self_view_since: Option<Moment>,
+    /// which picture of whom is on the graphics card (number, width, height)
+    vid_shown: HashMap<String, (u64, usize, usize)>,
+    /// what can be shared, listed when the menu opens
+    screens: Vec<(String, crate::video::ScreenSource)>,
+    ai: ai::Ai,
     settings: Settings,
     close_to_tray: bool,
     /// download photos by themselves: 0 never, 1 every chat, 2 personal chats only
@@ -350,7 +382,7 @@ pub struct App {
     editing: Option<String>,
     forward: Option<msgops::ForwardState>,
     confirm_delete: Option<(String, bool)>,
-    delete_opened: Option<Instant>,
+    delete_opened: Option<Moment>,
     hover_msg: Option<String>,
     hover_msg_next: Option<String>,
     chat_search: Option<msgops::ChatSearch>,
@@ -359,8 +391,8 @@ pub struct App {
     attach_caption: String,
     mentions: HashMap<String, String>,
     mention_fetch: Option<String>,
-    flash: Option<(String, Instant)>,
-    appear: HashMap<String, Instant>,
+    flash: Option<(String, Moment)>,
+    appear: HashMap<String, Moment>,
     max_rowid: i64,
     unread_marker: Option<(String, i64)>,
     at_bottom: bool,
@@ -368,8 +400,8 @@ pub struct App {
     scroll_bottom: bool,
     drafts: HashMap<String, String>,
     presence: HashMap<String, (bool, Option<i64>)>,
-    typing_sent: Option<(String, Instant)>,
-    last_keystroke: Instant,
+    typing_sent: Option<(String, Moment)>,
+    last_keystroke: Moment,
     online_sent: Option<bool>,
     /// 0 = online while the window is focused, 1 = while LiteWA is open, 2 = never
     presence_mode: u8,
@@ -378,14 +410,14 @@ pub struct App {
     zoom: f32,
     autostart: bool,
     starred: Vec<MsgRow>,
-    tab_changed: Instant,
+    tab_changed: Moment,
     send_btn: egui::Pos2,
 
     // v0.5
     wallpaper: u8,
     send_anim: u8,
     /// own messages flying from the send button: id -> (start time, start pos)
-    fly: HashMap<i64, (Instant, egui::Pos2)>,
+    fly: HashMap<i64, (Moment, egui::Pos2)>,
     attach_open: bool,
     attach_dialog_state: attach::AttachDialog,
     sticker_maker: Option<sticker_maker::StickerMaker>,
@@ -393,13 +425,35 @@ pub struct App {
     refreshed_avatars: HashSet<String>,
     aspect: HashMap<String, f32>,
     info_cache: Option<(String, Vec<(String, String, Option<Vec<u8>>, Option<String>)>, i64, Option<String>)>,
-    storage_cache: Option<u64>,
+    storage_cache: Later<u64>,
     rx_names: HashMap<String, String>,
-    pending_fly: Option<(Instant, egui::Pos2)>,
+    pending_fly: Option<(Moment, egui::Pos2)>,
     /// when the send button's plane left (it's hidden, then pops back)
-    plane_launch: Option<Instant>,
+    plane_launch: Option<Moment>,
     bubble_rects: HashMap<i64, egui::Rect>,
-    bottom_until: Option<Instant>,
+    letters: ((u32, u8), usize),
+    /// voice messages: their real sound as bars (from the file itself?), being worked out in
+    /// the background, and the one about to play
+    waves: HashMap<String, (bool, Option<(Arc<Vec<f32>>, Moment)>)>,
+    wave_rx: (std::sync::mpsc::Sender<(String, bool, Vec<f32>)>, std::sync::mpsc::Receiver<(String, bool, Vec<f32>)>),
+    voice_load: Option<(String, f32, std::sync::mpsc::Receiver<Option<Vec<i16>>>)>,
+    /// how much room each message took in the last frame, and for which width that holds
+    extents: Vec<scroller::Extent>,
+    extent_for: (i32, u32, bool),
+    /// the chat list: where it is, and what's left of gliding back to its top
+    list_offset: f32,
+    list_glide: Option<Spring>,
+    last_lifted: Option<String>,
+    /// the reply/edit strip above the message box: which one, since when
+    banner_since: Option<(String, Moment)>,
+    /// where each photo is drawn, for growing out of it
+    media_rects: HashMap<String, egui::Rect>,
+    /// when each picture was last on screen
+    tex_used: HashMap<String, Moment>,
+    /// where the message list is
+    scroller: scroller::Scroller,
+    clock: motion::Clock,
+    surfaces: flow::Surfaces,
     /// right-click popup on a message
     msg_menu: Option<msgops::MsgMenu>,
     /// chat list filter chip: 0 all, 1 unread, 2 groups
@@ -428,16 +482,16 @@ pub struct App {
     lock_input: String,
     lock_error: String,
     lock_minutes: u32,
-    last_input: Instant,
+    last_input: Moment,
     pin_setup: Option<(String, String)>,
     hotkey: Option<Box<dyn std::any::Any>>,
     hotkey_on: bool,
     spellcheck: bool,
     mini_chat: Option<String>,
-    mini_msgs: Option<(String, Instant, Vec<MsgRow>)>,
+    mini_msgs: Option<(String, Moment, Vec<MsgRow>)>,
     mini_text: String,
     privacy_requested: bool,
-    devices: Option<(Vec<String>, Vec<String>, Vec<String>)>,
+    devices: Later<(Vec<String>, Vec<String>, Vec<String>)>,
     new_account: String,
     spell_word: Option<(usize, usize, String)>,
     anims: HashMap<String, anim::Anim>,
@@ -447,11 +501,9 @@ pub struct App {
     packs: Vec<(i64, String, Vec<String>)>,
     wheel_pending: Vec2,
     smooth_scroll: bool,
-    prepend_fix: Option<(f32, f32)>,
-    scroll_set: Option<f32>,
     voice_speed: f32,
     msg_info: Option<(String, String)>,
-    swipe: Option<(String, f32, Instant)>,
+    swipe: Option<(String, f32, Moment)>,
     chat_timer: u32,
     /// the chat list paints the selection itself (gliding pill)
     glide_sel: bool,
@@ -459,10 +511,10 @@ pub struct App {
     names: HashMap<String, String>,
     update: crate::updater::Shared,
     auto_update: bool,
-    update_checked: Option<Instant>,
+    update_checked: Option<Moment>,
     update_dismissed: Option<String>,
     update_toasted: bool,
-    started: Instant,
+    started: Moment,
     /// locked chats (jids) and whether their list is showing (after the PIN)
     locked_chats: HashSet<String>,
     show_locked: bool,
@@ -486,24 +538,18 @@ pub struct App {
     /// style/theme change waiting for the "before" picture, whether it's captured, fade start
     pending_look: Option<(Option<u8>, Option<u8>)>,
     look_captured: bool,
-    look_fade: Option<Instant>,
-    /// popup layers we're unfolding
-    unfolding: HashSet<egui::LayerId>,
+    look_fade: Option<Moment>,
     /// position of the chat row being drawn in the visible list (for the reorder glide)
     row_pos: Option<usize>,
     /// first chat row laid out this frame: (position in the list, rect)
     first_row: Option<(usize, egui::Rect)>,
     /// a message deleted for me: (chat, id, when) — it fades out before it goes
-    vanish: Option<(String, String, Instant)>,
+    vanish: Option<(String, String, Moment)>,
     /// rail: last tab seen, the selected pill's rect, where it glides from and when it started
-    rail_last_tab: Tab,
-    rail_pill: Option<egui::Rect>,
-    rail_from: Option<egui::Rect>,
-    rail_moved: Instant,
     /// when the open chat was switched (entrance animation)
-    chat_opened: Instant,
+    chat_opened: Moment,
     /// first time a "pop" key was seen (badges, ticks, reactions)
-    pops: HashMap<u64, Instant>,
+    pops: HashMap<u64, Moment>,
     row_h: HashMap<String, (u64, f32)>,
     run_last: bool,
     wall_dialog: Option<String>,
@@ -520,7 +566,7 @@ pub struct App {
     /// message id we're picking a (non-quick) reaction emoji for
     react_picker: Option<String>,
     /// settings preview of the send animation
-    preview_fly: Option<Instant>,
+    preview_fly: Option<Moment>,
     /// in-app video player overlay: (player, texture, last frame seq, title)
     video: Option<(crate::player::VideoPlayer, Option<TextureHandle>, u64, String)>,
 }
@@ -533,13 +579,17 @@ impl App {
         shared: Arc<Shared>,
         db: Connection,
     ) -> Self {
+        cc.egui_ctx.add_plugin(CleanCopies);
         setup_style(&cc.egui_ctx);
         let ctx = cc.egui_ctx.clone();
+        // a chat opens in place: guess, measure and put right before anyone sees it
+        cc.egui_ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(4).unwrap());
         *shared.repaint.lock() = Some(Box::new(move || ctx.request_repaint()));
 
         let tray = if cfg!(windows) { tray::Tray::new(cc.egui_ctx.clone()) } else { None };
 
         let chats = db::load_chats(&db, now()).unwrap_or_default();
+        picker::index_emoji();
         let bump_on_send = db::kv_get(&db, "bump_on_send").as_deref() != Some("0");
         let recent_first = db::kv_get(&db, "stickers_recent_first").as_deref() == Some("1");
         let locked_chats = App::load_locked(&db);
@@ -559,6 +609,7 @@ impl App {
             None => 2,
         };
         picker::SKIN_TONE.store(db::kv_get(&db, "skin_tone").and_then(|v| v.parse().ok()).unwrap_or(0), Ordering::Relaxed);
+        let ai = ai::Ai::load(&db);
         let recent_emojis = db::kv_get(&db, "recent_emojis")
             .map(|v| v.split('\u{1f}').filter(|s| !s.is_empty()).map(str::to_string).collect())
             .unwrap_or_default();
@@ -597,12 +648,22 @@ impl App {
         apply_visuals(&cc.egui_ctx);
         let voice_speed: f32 = kv("voice_speed").and_then(|v| v.parse().ok()).unwrap_or(1.0);
         *crate::audio::MIC.lock() = kv("dev_mic").unwrap_or_default();
+        crate::audio::ECHO_CANCELLATION.store(kv("echo_cancellation").as_deref() != Some("0"), Ordering::Relaxed);
+        crate::audio::NOISE_SUPPRESSION.store(kv("noise_suppression").as_deref() != Some("0"), Ordering::Relaxed);
         *crate::audio::SPEAKER.lock() = kv("dev_spk").unwrap_or_default();
         crate::video::CAMERA.store(kv("dev_cam").and_then(|v| v.parse().ok()).unwrap_or(0), Ordering::Relaxed);
         fonts::load(&db);
         setup_fonts(&cc.egui_ctx, FONT_SCALE);
         apply_visuals(&cc.egui_ctx);
         let send_anim: u8 = kv("send_anim").and_then(|v| v.parse().ok()).unwrap_or(0);
+        // 0.10 made every animation anew: everyone sees them once, "Reduced" and "Off" stay a
+        // click away in the settings
+        if kv("anim_new").is_none() {
+            let _ = db::kv_set(&db, "anim_new", "1");
+            if kv("anim").as_deref() == Some("1") {
+                let _ = db::kv_set(&db, "anim", "2");
+            }
+        }
         let anim = AnimLevel::from_u8(kv("anim").and_then(|v| v.parse().ok()).unwrap_or(2));
         let mut settings = settings;
         settings.sound = flag("sound");
@@ -632,7 +693,7 @@ impl App {
             phone_input: String::new(),
             chats,
             chats_dirty: false,
-            chats_loaded_at: Instant::now(),
+            chats_loaded_at: Moment::now(),
             show_archived: false,
             search: String::new(),
             search_ran: String::new(),
@@ -676,6 +737,11 @@ impl App {
             picker: None,
             emoji_search: String::new(),
             picker_anchor: None,
+            picker_top: None,
+            emoji_shown: None,
+            wheel_vel: Vec2::ZERO,
+            wheel_at: Moment::now(),
+            min_size_for: 0.0,
             picker_last: PickerTab::Emoji,
             sticker_jump: None,
             emoji_jump: None,
@@ -686,6 +752,16 @@ impl App {
             player: None,
             video_upgrade: false,
             camera_on: false,
+            screen_on: false,
+            call_people: vec![],
+            call_aside: false,
+            call_seen: None,
+            call_shown: false,
+            call_at_rest: true,
+            self_view_since: None,
+            vid_shown: HashMap::new(),
+            screens: vec![],
+            ai,
             settings,
             close_to_tray,
             auto_dl,
@@ -719,7 +795,7 @@ impl App {
             drafts,
             presence: HashMap::new(),
             typing_sent: None,
-            last_keystroke: Instant::now(),
+            last_keystroke: Moment::now(),
             online_sent: None,
             presence_mode,
             ring: None,
@@ -727,7 +803,7 @@ impl App {
             zoom,
             autostart,
             starred: vec![],
-            tab_changed: Instant::now(),
+            tab_changed: Moment::now(),
             send_btn: egui::Pos2::ZERO,
             wallpaper,
             send_anim,
@@ -739,12 +815,26 @@ impl App {
             refreshed_avatars: HashSet::new(),
             aspect: HashMap::new(),
             info_cache: None,
-            storage_cache: None,
+            storage_cache: Default::default(),
             rx_names: HashMap::new(),
             pending_fly: None,
             plane_launch: None,
             bubble_rects: HashMap::new(),
-            bottom_until: None,
+            letters: ((0, 255), 0),
+            waves: HashMap::new(),
+            wave_rx: std::sync::mpsc::channel(),
+            voice_load: None,
+            extents: vec![],
+            extent_for: (0, 0, false),
+            list_offset: 0.0,
+            list_glide: None,
+            last_lifted: None,
+            banner_since: None,
+            media_rects: HashMap::new(),
+            tex_used: HashMap::new(),
+            scroller: Default::default(),
+            clock: Default::default(),
+            surfaces: Default::default(),
             msg_menu: None,
             chat_filter: 0,
             sticker_failed: HashSet::new(),
@@ -767,7 +857,7 @@ impl App {
             lock_input: String::new(),
             lock_error: String::new(),
             lock_minutes,
-            last_input: Instant::now(),
+            last_input: Moment::now(),
             pin_setup: None,
             hotkey: None,
             hotkey_on,
@@ -776,7 +866,7 @@ impl App {
             mini_msgs: None,
             mini_text: String::new(),
             privacy_requested: false,
-            devices: None,
+            devices: Default::default(),
             new_account: String::new(),
             spell_word: None,
             anims: HashMap::new(),
@@ -786,8 +876,6 @@ impl App {
             packs: packs_init,
             wheel_pending: Vec2::ZERO,
             smooth_scroll,
-            prepend_fix: None,
-            scroll_set: None,
             voice_speed,
             msg_info: None,
             swipe: None,
@@ -799,7 +887,7 @@ impl App {
             update_checked: None,
             update_dismissed: None,
             update_toasted: false,
-            started: Instant::now(),
+            started: Moment::now(),
             locked_chats,
             show_locked: false,
             lock_prompt: None,
@@ -814,15 +902,10 @@ impl App {
             pending_look: None,
             look_captured: false,
             look_fade: None,
-            unfolding: HashSet::new(),
             row_pos: None,
             first_row: None,
             vanish: None,
-            rail_last_tab: Tab::Chats,
-            rail_pill: None,
-            rail_from: None,
-            rail_moved: Instant::now(),
-            chat_opened: Instant::now(),
+                                            chat_opened: Moment::now(),
             pops: HashMap::new(),
             row_h: HashMap::new(),
             run_last: true,
@@ -930,7 +1013,7 @@ impl App {
                         }
                         None => what.to_string(),
                     };
-                    self.typing.insert(chat, (Instant::now(), label, who, audio));
+                    self.typing.insert(chat, (Moment::now(), label, who, audio));
                 } else {
                     self.typing.remove(&chat);
                 }
@@ -977,11 +1060,19 @@ impl App {
                     self.muted = false;
                     self.video_upgrade = false;
                     self.camera_on = false;
+                    self.screen_on = false;
+                    self.call_aside = false;
+                    self.call_people.clear();
                 }
                 if let CallUi::Active { video, .. } | CallUi::Outgoing { video, .. } = &c {
-                    self.camera_on = *video;
+                    self.camera_on = *video && !self.screen_on;
                 }
                 self.call = c;
+            }
+            UiEvent::CallPeople(p) => self.call_people = p,
+            UiEvent::CallVideo { camera, screen } => {
+                self.camera_on = camera;
+                self.screen_on = screen;
             }
             UiEvent::VideoUpgradeRequest => self.video_upgrade = true,
             UiEvent::StickersChanged => self.stickers_dirty = true,
@@ -1033,7 +1124,7 @@ impl App {
         if self.toasts.iter().any(|(t, _)| *t == msg) {
             return;
         }
-        self.toasts.push((msg, Instant::now()));
+        self.toasts.push((msg, Moment::now()));
         if self.toasts.len() > 3 {
             self.toasts.remove(0);
         }
@@ -1041,17 +1132,19 @@ impl App {
 
     fn open_chat(&mut self, jid: &str, jump_to: Option<(String, i64)>) {
         if self.open.as_deref() != Some(jid) {
-            // wallpapers stay loaded: switching chats must not flash the default background
-            self.textures.retain(|k, _| k.starts_with("qr") || k.starts_with("av:") || k.starts_with("em:") || k.starts_with("wall:"));
+            // pictures of the last chats stay loaded, so going back and forth doesn't flash
+            self.trim_textures();
             self.bubble_w.clear();
             self.row_h.clear();
+            self.extents.clear();
             self.save_draft();
             self.composer = self.drafts.get(jid).cloned().unwrap_or_default();
             self.reply_to = None;
             self.editing = None;
             self.chat_search = None;
             self.appear.clear();
-            self.chat_opened = Instant::now();
+            self.media_rects.clear();
+            self.chat_opened = Moment::now();
             self.new_below = 0;
             self.unread_marker = None;
             if jid.ends_with("@s.whatsapp.net") {
@@ -1073,7 +1166,7 @@ impl App {
             Some((id, ts)) => {
                 self.msgs = db::load_messages_since(&self.db, jid, ts - 3600).unwrap_or_default();
                 self.has_more = true;
-                self.scroll_to = Some(id);
+                self.scroll_to = Some((id, scroller::Place::Middle));
             }
             None => {
                 let unread = self.chats.iter().find(|c| c.jid == jid).map(|c| c.unread).unwrap_or(0);
@@ -1085,11 +1178,15 @@ impl App {
                     let incoming: Vec<&MsgRow> = self.msgs.iter().filter(|m| !m.from_me).collect();
                     if let Some(first) = incoming.len().checked_sub(unread as usize).and_then(|i| incoming.get(i)) {
                         self.unread_marker = Some((first.id.clone(), unread));
-                        self.scroll_to = Some(first.id.clone());
+                        self.scroll_to = Some((first.id.clone(), scroller::Place::Top));
                     }
                 }
             }
         }
+        // a chat always opens at its newest message, or at the one it was opened for
+        let to = self.scroll_to.take().and_then(|(id, place)| self.msgs.iter().find(|m| m.id == id).map(|m| (m.rowid, place)));
+        self.scroller.open(to);
+        self.at_bottom = to.is_none();
         self.max_rowid = self.msgs.iter().map(|m| m.rowid).max().unwrap_or(0);
         self.reactions = db::chat_reactions(&self.db, jid).unwrap_or_default();
         self.refresh_rx_names();
@@ -1099,6 +1196,52 @@ impl App {
             let _ = self.cmd.send(Cmd::RefreshAvatar(jid.to_string()));
         }
         let _ = self.cmd.send(Cmd::OpenedChat(jid.to_string()));
+    }
+
+    /// Draws the letters of every text size once, a size per frame right after the start. egui
+    /// makes them on first use otherwise, and when its picture of letters is full it has to grow
+    /// and go to the graphics card again: a tenth of a second in the middle of an animation.
+    fn warm_letters(&mut self, ctx: &egui::Context) {
+        const LETTERS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789çğıöşüÇĞİÖŞÜâéñäß.,:;!?'\"()/-_+*@#%&=<>…·~“”’";
+        const SIZES: [f32; 10] = [14.5, 13.5, 12.5, 15.5, 12.0, 13.0, 14.0, 11.0, 16.0, 24.0];
+        let shape = (ctx.pixels_per_point().to_bits(), style::style());
+        if self.letters.0 != shape {
+            // very large letters first: they make it grow to its full size at once
+            self.letters = (shape, 0);
+            for i in 0..3 {
+                ctx.fonts_mut(|f| f.layout_no_wrap("MWQB@".into(), FontId::proportional(210.0 + i as f32), Color32::WHITE));
+            }
+        }
+        let n = self.letters.1;
+        let bold_f = egui::FontFamily::Name("bold".into());
+        if let Some(size) = SIZES.get(n / 2) {
+            let family = if n % 2 == 0 { egui::FontFamily::Proportional } else { bold_f };
+            ctx.fonts_mut(|f| f.layout_no_wrap(LETTERS.into(), FontId::new(*size, family), Color32::WHITE));
+            self.letters.1 += 1;
+            ctx.request_repaint();
+        }
+    }
+
+    /// Drops the pictures that weren't shown for the longest time once there are too many.
+    fn trim_textures(&mut self) {
+        const KEEP: usize = 160 << 20;
+        let sticky = |k: &str| k.starts_with("qr") || k.starts_with("av:") || k.starts_with("em:") || k.starts_with("wall:");
+        let size = |t: &TextureHandle| t.byte_size();
+        let mut total: usize = self.textures.iter().filter(|(k, _)| !sticky(k)).map(|(_, t)| size(t)).sum();
+        if total <= KEEP {
+            return;
+        }
+        let mut old: Vec<(Moment, String)> = self.textures.keys().filter(|k| !sticky(k)).map(|k| (self.tex_used.get(k).copied().unwrap_or(Moment::past()), k.clone())).collect();
+        old.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        for (_, k) in old {
+            if total <= KEEP / 2 {
+                break;
+            }
+            if let Some(t) = self.textures.remove(&k) {
+                total = total.saturating_sub(size(&t));
+            }
+            self.tex_used.remove(&k);
+        }
     }
 
     fn request_info(&mut self, jid: &str) {
@@ -1133,14 +1276,17 @@ impl App {
             Some(ft) => db::load_messages_since(&self.db, &chat, ft).unwrap_or_default(),
             None => db::load_messages(&self.db, &chat, None, PAGE).unwrap_or_default(),
         };
-        // new arrivals get an entrance animation
-        let now = Instant::now();
+        // new arrivals get an entrance animation, and the list slides up to make room
+        if msgs.iter().any(|m| m.rowid > self.max_rowid) {
+            self.scroller.arrival();
+        }
+        let now = Moment::now();
         for m in msgs.iter().filter(|m| m.rowid > self.max_rowid) {
             if m.from_me
                 && let Some((t, p)) = self.pending_fly.take()
                 && t.elapsed() < Duration::from_secs(3)
             {
-                self.fly.insert(m.rowid, (Instant::now(), p));
+                self.fly.insert(m.rowid, (Moment::now(), p));
                 continue;
             }
             self.appear.insert(m.id.clone(), now);
@@ -1149,6 +1295,11 @@ impl App {
             }
         }
         self.max_rowid = msgs.iter().map(|m| m.rowid).max().unwrap_or(self.max_rowid);
+        // sizes stay with their messages when some come or go
+        if msgs.len() != self.msgs.len() {
+            let old: HashMap<i64, scroller::Extent> = self.extents.iter().filter(|e| e.count == 1).map(|e| (e.row, *e)).collect();
+            self.extents = msgs.iter().map(|m| old.get(&m.rowid).copied().unwrap_or_default()).collect();
+        }
         self.msgs = msgs;
         self.pins = crate::db_extra::pins(&self.db, &chat);
         self.gif_ids = crate::db_extra::gifs(&self.db, &chat);
@@ -1176,6 +1327,7 @@ impl App {
         let Some(first) = self.msgs.first() else { return };
         let mut older = db::load_messages(&self.db, &chat, Some((first.ts, first.rowid)), PAGE).unwrap_or_default();
         self.has_more = older.len() as i64 == PAGE;
+        self.extents.splice(0..0, std::iter::repeat_n(Default::default(), older.len()));
         older.append(&mut self.msgs);
         self.msgs = older;
     }
@@ -1249,7 +1401,7 @@ impl App {
         }
         if cmd && pressed(Key::K) {
             self.tab = Tab::Chats;
-            self.tab_changed = Instant::now();
+            self.tab_changed = Moment::now();
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique("chat_list_search")));
         }
         if cmd && pressed(Key::E) && self.open.is_some() {
@@ -1257,13 +1409,13 @@ impl App {
         }
         if cmd && pressed(Key::Comma) {
             self.tab = Tab::Settings;
-            self.tab_changed = Instant::now();
+            self.tab_changed = Moment::now();
         }
         if cmd && !shift {
             for (k, t) in [(Key::Num1, Tab::Chats), (Key::Num2, Tab::Calls), (Key::Num3, Tab::Status), (Key::Num4, Tab::Channels), (Key::Num5, Tab::Communities)] {
                 if pressed(k) {
                     self.tab = t;
-                    self.tab_changed = Instant::now();
+                    self.tab_changed = Moment::now();
                 }
             }
         }
@@ -1312,7 +1464,14 @@ impl App {
     /// decode threads, so a slow disk / virus scanner never stalls the window.
     fn texture(&mut self, ctx: &egui::Context, key: &str, max_px: u32, src: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) -> Option<TextureHandle> {
         if let Some(t) = self.textures.get(key) {
-            return Some(t.clone());
+            let t = t.clone();
+            match self.tex_used.get_mut(key) {
+                Some(u) => *u = Moment::now(),
+                None => {
+                    self.tex_used.insert(key.to_string(), Moment::now());
+                }
+            }
+            return Some(t);
         }
         if self.img_loading.contains(key) || self.bad_images.contains(key) {
             return None;
@@ -1354,8 +1513,8 @@ impl eframe::App for App {
         if std::env::var_os("LITEWA_FPS").is_some() {
             use std::sync::atomic::AtomicU64;
             static N: AtomicU64 = AtomicU64::new(0);
-            static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-            let t0 = T0.get_or_init(Instant::now);
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let t0 = T0.get_or_init(std::time::Instant::now);
             let n = N.fetch_add(1, Ordering::Relaxed);
             if n.is_multiple_of(60) {
                 eprintln!("frame {n} at {:.2}s", t0.elapsed().as_secs_f32());
@@ -1416,7 +1575,7 @@ impl eframe::App for App {
                     let c = self.chats.remove(now_i);
                     self.chats.insert(b.min(self.chats.len()), c);
                 }
-                self.chats_loaded_at = Instant::now();
+                self.chats_loaded_at = Moment::now();
                 if let Some(t) = &self.tray {
                     t.set_unread(self.chats.iter().filter(|c| c.unread > 0 && !c.muted).count());
                 }
@@ -1488,10 +1647,15 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let prof = std::env::var_os("LITEWA_PROF").is_some().then(Instant::now);
+        #[cfg(feature = "demo")]
+        if !ui.ctx().will_discard() {
+            demo::time_frame(_frame.info().cpu_usage);
+        }
+        let prof = std::env::var_os("LITEWA_PROF").is_some().then(std::time::Instant::now);
         self.ui_inner(ui);
         let ctx = ui.ctx().clone();
-        self.unfold_popups(&ctx);
+        self.flow_popups(&ctx);
+        style::glass_popups(&ctx);
         self.look_frame_end(&ctx);
         style::paint_scanlines(ui.ctx());
         if let Some(t) = prof {
@@ -1512,14 +1676,16 @@ impl App {
         let ctx = ui.ctx().clone();
         liquid::reset_snapshot();
         self.look_frame_start(&ctx);
-        // glass ripples where you click it
+        self.warm_letters(&ctx);
+        self.keep_min_size(&ctx);
+        // glass lights up where you press it
         if style::real_glass()
             && self.anim != AnimLevel::Off
             && let Some(p) = ctx.input(|i| i.pointer.press_origin().filter(|_| i.pointer.primary_pressed()))
         {
-            *liquid::RIPPLE.lock() = Some((p, Instant::now()));
+            *liquid::PRESS.lock() = Some((p, Moment::now()));
         }
-        if liquid::ripple_active() {
+        if liquid::press_active() {
             ctx.request_repaint();
         }
         if let Some((chat, id, t)) = &self.vanish
@@ -1529,8 +1695,24 @@ impl App {
             self.vanish = None;
         }
         fx::ANIM_OFF.store(self.anim == AnimLevel::Off, Ordering::Relaxed);
+        motion::LEVEL.store(self.anim.as_u8() as u32, Ordering::Relaxed);
         // the pointer is the light that glints on the glass
         *liquid::LIGHT.lock() = if style::real_glass() { ctx.input(|i| i.pointer.hover_pos()) } else { None };
+        // The graphics driver prepares each kind of glass (and the copies it looks through) the
+        // first time it's drawn: do that now, under the background, and not in the first chat.
+        if (2..6).contains(&self.letters.1) && style::real_glass() {
+            let screen = ctx.content_rect();
+            let chat = screen.with_min_x(screen.left() + 420.0);
+            let p = ctx.layer_painter(egui::LayerId::background());
+            p.add(liquid::snapshot(chat));
+            for (i, h) in [60.0, 140.0, 300.0].into_iter().enumerate() {
+                let r = egui::Rect::from_min_size(chat.min + Vec2::new(20.0, 80.0 * i as f32), Vec2::new(260.0, h));
+                p.add(style::glass_bubble(r, CornerRadius::same(16), BUBBLE_OUT()));
+                p.add(style::selection_glass(r, 16.0, Color32::from_white_alpha(30), 0.5));
+                p.add(style::melted_menu(r, 14.0, (r.translate(Vec2::new(0.0, h + 6.0)), 14.0, 20.0), 1.0));
+            }
+            p.add(style::glass_shape_ex(egui::Rect::from_min_size(chat.min + Vec2::splat(8.0), Vec2::new(chat.width() - 16.0, 60.0)), 20.0, style::bar_tint(), style::Glass::Bar, 1.0));
+        }
         self.glass_backdrop(&ctx);
         if self.hotkey.is_none() && self.hotkey_on {
             self.setup_hotkey(&ctx);
@@ -1578,6 +1760,7 @@ impl App {
         }
         self.shortcuts(&ctx);
 
+        let mut main_area = ctx.content_rect();
         match self.phase {
             Phase::Connecting => {
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(BG())).show(ui, |ui| {
@@ -1607,7 +1790,8 @@ impl App {
                     .resizable(true)
                     .default_size(340.0)
                     .min_size(260.0)
-                    .max_size(520.0)
+                    // the chat keeps its room when the window gets narrow
+                    .max_size((ctx.content_rect().width() - 80.0 - MIN_CHAT_W).clamp(260.0, 520.0))
                     .frame(style::panel_frame(SIDEBAR(), 20))
                     .show_separator_line(style::style() != 1)
                     .show(ui, |ui| {
@@ -1615,13 +1799,13 @@ impl App {
                             let r = ui.max_rect();
                             ui.painter().set(s, style::glass_shape(r, 20.0, SIDEBAR()));
                         }
-                        let k = fx::ease(self.tab_changed.elapsed().as_secs_f32() / self.anim_secs(0.2).max(0.001));
-                        if k < 1.0 {
+                        let k = motion::curve(self.tab_changed.secs(), Tuning::new(0.30, 1.0));
+                        if k < 0.998 {
                             ui.set_opacity(k);
                             ui.ctx().request_repaint();
                         }
                         // the new panel slides in from the rail
-                        let r = ui.max_rect().translate(Vec2::new(-(1.0 - k) * 12.0, 0.0));
+                        let r = ui.max_rect().translate(Vec2::new(-(1.0 - k) * 16.0, 0.0));
                         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| match self.tab {
                             Tab::Chats => self.sidebar(ui),
                             Tab::Calls => self.calls_panel(ui),
@@ -1632,16 +1816,30 @@ impl App {
                             Tab::Starred => self.starred_panel(ui),
                         });
                     });
-                let in_call_screen = callview::wants_call_screen(&self.call, &self.shared);
-                let info_t = self.anim_bool(ui.ctx(), "info_open", self.info_open && self.open.is_some() && !in_call_screen && self.status_view.is_none(), 0.22);
-                if info_t > 0.01 {
+                let in_call_screen = self.call_screen_open();
+                let to_call = self.call_wants_screen();
+                let info_t = self.anim_bool(ui.ctx(), "info_open", self.info_open && self.open.is_some() && !to_call && self.status_view.is_none(), 0.25);
+                // Beside the chat while the chat keeps a usable width, otherwise over it: it used to
+                // take its 360 points no matter what and squash the chat into a thin strip.
+                let room = ui.available_rect_before_wrap();
+                let info_w = INFO_W.min(room.width());
+                let beside = room.width() - INFO_W >= MIN_CHAT_W;
+                if info_t > 0.01 && beside {
                     egui::Panel::right("info")
                         .resizable(false)
-                        .exact_size(360.0 * info_t)
-                        .frame(egui::Frame::new().fill(SIDEBAR()))
-                        .show(ui, |ui| self.info_panel(ui));
+                        .exact_size(info_w * info_t)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::new().fill(if style::style() == 1 { Color32::TRANSPARENT } else { SIDEBAR() }))
+                        .show(ui, |ui| {
+                            // laid out at full width and uncovered, so nothing reflows on the way in
+                            let r = ui.max_rect();
+                            ui.set_clip_rect(ui.clip_rect().intersect(r));
+                            let full = egui::Rect::from_min_size(r.min, Vec2::new(info_w, r.height()));
+                            self.info_body(ui, full);
+                        });
                 }
                 egui::CentralPanel::default().frame(egui::Frame::new().fill(BG())).show(ui, |ui| {
+                    main_area = ui.max_rect();
                     if in_call_screen {
                         self.call_screen(ui);
                     } else if self.status_view.is_some() {
@@ -1651,10 +1849,21 @@ impl App {
                         self.clear_chat_color();
                     }
                 });
+                if info_t > 0.01 && !beside {
+                    self.info_sheet(&ctx, room, info_w, info_t);
+                }
             }
         }
 
-        self.call_banner(&ctx);
+        self.call_surface(&ctx, main_area);
+        self.ai_tick();
+        if self.shared.video.screen_closed.swap(false, Ordering::Relaxed) && self.screen_on {
+            let _ = self.cmd.send(Cmd::ShareScreen(None));
+            self.toast("The window you shared was closed".into());
+        }
+        #[cfg(feature = "demo")]
+        self.demo_tick();
+        self.summary_ui(&ctx);
 
         self.attach_dialogs(&ctx);
         self.sticker_maker_ui(&ctx);
@@ -1678,39 +1887,130 @@ impl App {
 
         // Toasts: slide in from the right, fade out
         if !self.toasts.is_empty() {
-            let secs = self.anim_secs(0.25).max(0.001);
             egui::Area::new(egui::Id::unique("litewa_toasts"))
                 .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -80.0))
                 .order(egui::Order::Foreground)
                 .show(&ctx, |ui| {
                     for (t, at) in &self.toasts {
-                        let age = at.elapsed().as_secs_f32();
-                        let k_in = fx::ease(age / secs);
-                        let k_out = ((6.0 - age) / 0.4).clamp(0.0, 1.0);
-                        let k = k_in.min(k_out);
-                        ui.scope(|ui| {
-                            ui.set_opacity(k);
-                            ui.horizontal(|ui| {
-                                ui.add_space((1.0 - k_in) * 60.0);
-                                let err = t.contains("fail") || t.contains("rror") || t.contains("couldn't") || t.contains("no longer");
-                                egui::Frame::new()
-                                    .fill(if err { Color32::from_rgb(0x5c, 0x1e, 0x1e) } else { HEADER() })
-                                    .stroke(Stroke::new(1.0, if err { Color32::from_rgb(0x8c, 0x2e, 0x2e) } else { ACCENT().gamma_multiply(0.6) }))
-                                    .corner_radius(10)
-                                    .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(80) })
-                                    .inner_margin(Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width(360.0);
-                                        ui.label(RichText::new(t).color(if err { Color32::WHITE } else { TEXT() }));
-                                    });
-                            });
+                        // springs in like a drop, and the others close the gap when it goes
+                        let k = motion::curve(at.secs(), Tuning::APPEAR);
+                        let out = motion::smoothstep(6.0 - self.anim_secs(0.35).max(0.001), 6.0, at.secs());
+                        ui.set_opacity(motion::smoothstep(0.0, 0.6, k) * (1.0 - out));
+                        let r = flow::scaled(ui, (0.7 + 0.3 * k) * (1.0 - 0.15 * out), |r: &egui::Response| r.rect.right_center(), |ui| {
+                            let err = t.contains("fail") || t.contains("rror") || t.contains("couldn't") || t.contains("no longer");
+                            egui::Frame::new()
+                                .fill(if err { Color32::from_rgb(0x5c, 0x1e, 0x1e) } else { style::popup_fill() })
+                                .stroke(Stroke::new(1.0, if err { Color32::from_rgb(0x8c, 0x2e, 0x2e) } else { ACCENT().gamma_multiply(0.6) }))
+                                .corner_radius(14)
+                                .shadow(egui::epaint::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(80) })
+                                .inner_margin(Margin::symmetric(14, 9))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(360.0);
+                                    ui.label(RichText::new(t).color(if err { Color32::WHITE } else { TEXT() }));
+                                })
+                                .response
                         });
-                        ui.add_space(6.0);
+                        ui.add_space(6.0 - (r.rect.height() + 6.0 + ui.spacing().item_spacing.y) * out);
                     }
                 });
-            ctx.request_repaint_after(Duration::from_millis(30));
+            // only draw while one is moving; otherwise wake up when the next one leaves
+            let busy = self.toasts.iter().any(|(_, t)| t.secs() < 1.5 || t.secs() > 5.6);
+            if busy {
+                ctx.request_repaint();
+            } else {
+                let next = self.toasts.iter().map(|(_, t)| 5.6 - t.secs()).fold(5.6, f32::min);
+                ctx.request_repaint_after(Duration::from_secs_f32(next.max(0.01)));
+            }
         }
         self.fx_paint(&ctx);
+    }
+}
+
+/// Something slow to find out: worked out once, on a thread of its own.
+pub(crate) enum Later<T> {
+    New,
+    Asked(std::sync::mpsc::Receiver<T>),
+    Here(T),
+}
+
+impl<T> Default for Later<T> {
+    fn default() -> Self {
+        Self::New
+    }
+}
+
+impl<T: Send + 'static> Later<T> {
+    fn get(&mut self, ctx: &egui::Context, find: impl FnOnce() -> T + Send + 'static) -> Option<&T> {
+        match self {
+            Self::New => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(find());
+                    ctx.request_repaint();
+                });
+                *self = Self::Asked(rx);
+            }
+            Self::Asked(rx) => {
+                if let Ok(v) = rx.try_recv() {
+                    *self = Self::Here(v);
+                }
+            }
+            Self::Here(_) => {}
+        }
+        if let Self::Here(v) = self { Some(v) } else { None }
+    }
+}
+
+/// Width of the contact / group info panel, and the least a chat is squeezed to for it.
+const INFO_W: f32 = 360.0;
+const MIN_CHAT_W: f32 = 400.0;
+
+impl App {
+    /// The info panel over the chat (narrow windows): slides in, a click beside it closes it.
+    fn info_sheet(&mut self, ctx: &egui::Context, room: egui::Rect, w: f32, t: f32) {
+        let rect = egui::Rect::from_min_size(egui::pos2(room.right() - w * t, room.top()), Vec2::new(w, room.height()));
+        egui::Area::new(egui::Id::unique("info_sheet")).order(egui::Order::Foreground).fixed_pos(room.min).constrain(false).show(ctx, |ui| {
+            ui.set_clip_rect(room);
+            let (_, back) = ui.allocate_exact_size(room.size(), Sense::click());
+            ui.painter().rect_filled(room, 0.0, Color32::from_black_alpha((90.0 * t) as u8));
+            if back.clicked() {
+                self.info_open = false;
+            }
+            // clicks on the sheet itself stay there
+            ui.interact(rect, egui::Id::unique("info_sheet_body"), Sense::click());
+            if style::style() != 1 {
+                if style::shadows() {
+                    ui.painter().add(egui::epaint::Shadow { offset: [0, 0], blur: 24, spread: 0, color: Color32::from_black_alpha((120.0 * t) as u8) }.as_shape(rect, CornerRadius::ZERO));
+                }
+                ui.painter().rect_filled(rect, 0.0, SIDEBAR().to_opaque());
+            }
+            self.info_body(ui, rect);
+        });
+    }
+
+    /// The info panel in `r`; a rounded pane of its own in Liquid Glass, like the chat list.
+    fn info_body(&mut self, ui: &mut egui::Ui, r: egui::Rect) {
+        if style::style() != 1 {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| self.info_panel(ui));
+            return;
+        }
+        let r = r.shrink(6.0);
+        ui.painter().add(style::glass_shape(r, 20.0, SIDEBAR()));
+        // the content keeps clear of the round corners
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 5.0))), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(r.shrink(3.0)));
+            self.info_panel(ui);
+        });
+    }
+
+    /// The window can't be made so small that the layout falls apart (counts the zoom in).
+    fn keep_min_size(&mut self, ctx: &egui::Context) {
+        let z = ctx.zoom_factor();
+        if self.min_size_for != z {
+            self.min_size_for = z;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(Vec2::new(760.0, 440.0)));
+        }
     }
 }
 
@@ -1768,7 +2068,6 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let r = icon_btn(ui, icons::DOTS_THREE_VERTICAL, 20.0, "Menu", false);
                     egui::Popup::menu(&r).show(|ui| {
-                        ui.set_min_width(220.0);
                         if menu_item(ui, icons::USERS_THREE, "New group", false) {
                             self.new_group = Some(NewGroup::default());
                             ui.close();
@@ -1776,7 +2075,7 @@ impl App {
                         if menu_item(ui, icons::STAR, "Starred messages", false) {
                             self.starred = db::starred_messages(&self.db).unwrap_or_default();
                             self.tab = Tab::Starred;
-                            self.tab_changed = Instant::now();
+                            self.tab_changed = Moment::now();
                             ui.close();
                         }
                         if menu_item(ui, icons::ARCHIVE, "Archived chats", false) {
@@ -1791,7 +2090,7 @@ impl App {
                         }
                         if menu_item(ui, icons::GEAR_SIX, "Settings", false) {
                             self.tab = Tab::Settings;
-                            self.tab_changed = Instant::now();
+                            self.tab_changed = Moment::now();
                             ui.close();
                         }
                         if self.app_lock.is_some() && menu_item(ui, icons::LOCK, "Lock now", false) {
@@ -1906,7 +2205,7 @@ impl App {
         let mut clicked: Option<(String, Option<(String, i64)>)> = None;
         if !self.hits.is_empty() {
             // Search mode: chats first, then message hits.
-            egui::ScrollArea::vertical().id_salt("ui_1737").auto_shrink([false, false]).show(ui, |ui| {
+            scroller::elastic(ui, "ui_1737", egui::ScrollArea::vertical().id_salt("ui_1737").auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
                 if !list.is_empty() {
                     list_title(ui, "Chats");
                     for &i in &list {
@@ -1930,7 +2229,7 @@ impl App {
                         clicked = Some((h.chat.clone(), Some((h.id.clone(), h.ts))));
                     }
                 }
-            });
+            }));
         } else if list.is_empty() {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
@@ -1942,10 +2241,21 @@ impl App {
             let sel_j = self.open.as_ref().and_then(|o| list.iter().position(|&i| self.chats[i].jid == *o));
             let ctx = ui.ctx().clone();
             let mut area = egui::ScrollArea::vertical().id_salt("ui_1772").auto_shrink([false, false]);
+            // back to the top glides there
+            let gap = row_h + ui.spacing().item_spacing.y;
             if std::mem::take(&mut self.list_to_top) {
-                area = area.vertical_scroll_offset(0.0);
+                self.list_glide = Some(Spring::new(self.list_offset.min(gap * 12.0)));
             }
-            area.show_rows(ui, row_h, list.len(), |ui, range| {
+            if let Some(g) = &mut self.list_glide {
+                let wheel = ctx.input(|i| i.smooth_scroll_delta.y != 0.0);
+                let moving = motion::tuned(Tuning::new(0.42, 1.0)).is_some_and(|t| g.step_within(0.0, t, ctx.input(|i| i.stable_dt).min(0.05), motion::POINTS));
+                area = area.vertical_scroll_offset(g.value.max(0.0));
+                if !moving || wheel {
+                    self.list_glide = None;
+                }
+                ctx.request_repaint();
+            }
+            let out = scroller::elastic(ui, "chat_list", area, |area, ui| area.show_rows(ui, row_h, list.len(), |ui, range| {
                 // the selection is one pill that glides from row to row
                 let slot = ui.painter().add(egui::Shape::Noop);
                 self.first_row = None;
@@ -1961,15 +2271,17 @@ impl App {
                 self.glide_sel = false;
                 // positions come from a row that was really laid out this frame (scroll-proof)
                 if let (Some(j), Some((n0, r0))) = (sel_j, self.first_row) {
-                    let jj = self.anim_value(&ctx, "sel_glide", j as f32, 0.22);
-                    let y = r0.top() + (jj - n0 as f32) * (row_h + ui.spacing().item_spacing.y);
-                    let card = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), y), Vec2::new(ui.max_rect().width(), row_h)).shrink2(Vec2::new(8.0, 2.0));
+                    let base = egui::pos2(ui.max_rect().left(), r0.top() - n0 as f32 * gap);
+                    let to = egui::Rect::from_min_size(base + Vec2::new(0.0, j as f32 * gap), Vec2::new(ui.max_rect().width(), row_h)).shrink2(Vec2::new(8.0, 2.0));
+                    // it stretches along the way and slims a little, like a drop
+                    let (card, moving) = flow::travel(&ctx, egui::Id::unique("sel_glide"), base, to, Tuning::new(0.34, 0.80));
                     let mut shapes = vec![];
                     let p = ui.painter().clone();
-                    style::selected_row_shapes(&p, card, 1.0, &mut shapes);
+                    style::selected_row_shapes(&p, card, 1.0, moving, &mut shapes);
                     ui.painter().set(slot, egui::Shape::Vec(shapes));
                 }
-            });
+            }));
+            self.list_offset = out.state.clamped_offset().y;
         }
         if let Some((jid, jump)) = clicked {
             self.open_chat(&jid, jump);
@@ -2106,7 +2418,7 @@ impl App {
             } else {
                 RichText::new(chat.split('@').next().map(|n| format!("+{n}")).unwrap_or_default()).color(MUTED())
             };
-            ui.label(sub.size(12.5));
+            ui.add(egui::Label::new(sub.size(12.5)).truncate().selectable(false));
         });
     }
 
@@ -2171,12 +2483,19 @@ impl App {
                         if icon_btn(ui, icons::MAGNIFYING_GLASS, 20.0, "Search (Ctrl+F)", self.chat_search.is_some()).clicked() {
                             self.chat_search = if self.chat_search.is_some() { None } else { Some(msgops::ChatSearch { query: String::new(), ran: String::new(), hits: vec![], idx: 0 }) };
                         }
-                        if !is_group && !is_channel && matches!(self.call, CallUi::Idle) {
-                            if icon_btn(ui, icons::PHONE, 20.0, "Voice call", false).clicked() {
-                                let _ = self.cmd.send(Cmd::StartCall { chat: chat.clone(), video: false });
-                            }
-                            if icon_btn(ui, icons::VIDEO_CAMERA, 21.0, "Video call", false).clicked() {
-                                let _ = self.cmd.send(Cmd::StartCall { chat: chat.clone(), video: true });
+                        if self.ai.on && !is_channel && icon_btn(ui, icons::SPARKLE, 20.0, "Summarize with Claude", false).clicked() {
+                            self.open_summary(&chat, &title);
+                        }
+                        if !is_channel && matches!(self.call, CallUi::Idle) {
+                            for (glyph, size, tip, video) in [(icons::PHONE, 20.0, "Voice call", false), (icons::VIDEO_CAMERA, 21.0, "Video call", true)] {
+                                if icon_btn(ui, glyph, size, tip, false).clicked() {
+                                    if is_group {
+                                        // rings everyone: ask first
+                                        self.confirm = Some(Confirm::GroupCall(chat.clone(), title.clone(), video));
+                                    } else {
+                                        let _ = self.cmd.send(Cmd::StartCall { chat: chat.clone(), video });
+                                    }
+                                }
                             }
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -2201,7 +2520,7 @@ impl App {
                 if let Some(sl) = gslot {
                     let r = ui.min_rect();
                     let r = egui::Rect::from_min_max(r.min - Vec2::new(16.0, 9.0), r.max + Vec2::new(10.0, 9.0));
-                    ui.painter().set(sl, style::glass_shape_ex(r, 20.0, style::bar_tint(), 10.0));
+                    ui.painter().set(sl, style::glass_shape_ex(r, 20.0, style::bar_tint(), style::Glass::Bar, 1.0));
                 }
                 if overlay {
                     // search bar and pinned message ride along under the floating header
@@ -2298,10 +2617,10 @@ impl App {
                                 }
                             }
                             if resp.changed() {
-                                self.last_keystroke = Instant::now();
+                                self.last_keystroke = Moment::now();
                                 let stale = self.typing_sent.as_ref().is_none_or(|(c, t)| *c != chat || t.elapsed() > Duration::from_secs(8));
                                 if !self.composer.trim().is_empty() && stale {
-                                    self.typing_sent = Some((chat.clone(), Instant::now()));
+                                    self.typing_sent = Some((chat.clone(), Moment::now()));
                                     let _ = self.cmd.send(Cmd::Typing { chat: chat.clone(), state: 1 });
                                 }
                             }
@@ -2310,24 +2629,28 @@ impl App {
                             }
                         });
                     });
+                // the picker floats above the whole box, however many lines it has
+                if let Some(a) = &mut self.picker_anchor {
+                    a.min.y = pill.response.rect.top() + 2.0;
+                }
                 if let Some(t) = self.quick_reply_popup(ui, pill.response.rect) {
                     self.composer = t;
                     self.focus_composer = true;
                 }
                 if let Some(s) = glass_at {
-                    ui.painter().set(s, style::glass_shape_ex(pill.response.rect, lk.pill.min(23) as f32, style::bar_tint(), 8.0));
+                    ui.painter().set(s, style::glass_shape_ex(pill.response.rect, lk.pill.min(23) as f32, style::bar_tint(), style::Glass::Bar, 1.0));
                 }
                 // the round action button
                 let empty = self.composer.trim().is_empty();
                 let (r, b) = ui.allocate_exact_size(Vec2::splat(btn), Sense::click());
                 let r = egui::Rect::from_center_size(egui::pos2(r.center().x, pill.response.rect.center().y), r.size());
                 self.send_btn = r.center();
-                let ready = self.anim_bool(ui.ctx(), "send_ready", !empty, 0.2);
+                let ready = self.anim_bool(ui.ctx(), "send_ready", !empty, 0.18);
                 let hov = self.anim_bool(ui.ctx(), "send_hov", b.hovered(), 0.12);
-                let press = self.anim_bool(ui.ctx(), "send_press", b.is_pointer_button_down_on(), 0.08);
+                let press = flow::press(ui.ctx(), egui::Id::unique("send"), b.is_pointer_button_down_on());
                 let o = r.center();
                 let p = ui.painter();
-                let rad = 23.0 * (1.0 + 0.05 * hov - 0.08 * press);
+                let rad = 23.0 * (1.0 + 0.05 * hov - 0.12 * press);
                 match style::style() {
                     // Material: rounded-square FAB; brutal: outlined block with a hard shadow
                     3 => {
@@ -2364,7 +2687,7 @@ impl App {
                             self.plane_launch = None;
                         }
                         ui.ctx().request_repaint();
-                        if e < 0.55 { 0.0 } else { fx::ease_back(((e - 0.55) / 0.3).min(1.0)) }
+                        if e < 0.55 { 0.0 } else { motion::curve(e - 0.55, Tuning::new(0.34, 0.55)) }
                     }
                     _ => 1.0,
                 };
@@ -2417,11 +2740,11 @@ impl App {
                     let link = self.take_composer_preview();
                     let _ = self.cmd.send(Cmd::OpenedChat(chat.clone())); // replying reads the chat
                     let _ = self.cmd.send(Cmd::SendText { chat: chat.clone(), text, reply_to: self.reply_to.take(), mentions, preview: link });
-                    self.pending_fly = Some((Instant::now(), self.send_btn));
+                    self.pending_fly = Some((Moment::now(), self.send_btn));
                     if self.bump_on_send && !self.chats.first().is_some_and(|c| c.jid == chat) {
                         self.list_to_top = true;
                     }
-                    self.plane_launch = Some(Instant::now());
+                    self.plane_launch = Some(Moment::now());
                 }
                 self.unread_marker = None;
                 self.scroll_bottom = true;
@@ -2451,32 +2774,29 @@ impl App {
 
         // Messages
         let max_bubble = (ui.available_width() * 0.68).clamp(220.0, 620.0);
-        let mut load_older = false;
+        let mut rows: Vec<scroller::Row> = Vec::with_capacity(self.msgs.len());
         let mut actions: Vec<Action> = vec![];
-        let scroll_to = self.scroll_to.take();
-        let msgs = std::mem::take(&mut self.msgs);
-        // one scroll state per chat, so switching chats never lands in the middle of nowhere
-        let mut area = egui::ScrollArea::vertical().id_salt(("msgs", &chat)).stick_to_bottom(scroll_to.is_none()).auto_shrink([false, false]);
-        if let Some(y) = self.scroll_set.take() {
-            area = area.vertical_scroll_offset(y);
+        // a message to go to in this chat (search, a quote, a pin): glide there
+        if let Some((id, place)) = self.scroll_to.take()
+            && let Some(m) = self.msgs.iter().find(|m| m.id == id)
+        {
+            self.scroller.go_to(m.rowid, place);
         }
-        // keep pinning to the bottom briefly: the sent message arrives a few frames later
         if std::mem::take(&mut self.scroll_bottom) {
-            self.bottom_until = Some(Instant::now() + Duration::from_millis(900));
+            self.scroller.go_to_bottom();
             self.new_below = 0;
         }
+        let msgs = std::mem::take(&mut self.msgs);
         // only wheel input over the chat counts (scrolling Settings or the chat list must not
         // move the chat or load older messages)
-        let over_chat = ctx.pointer_hover_pos().is_some_and(|p| ui.max_rect().contains(p));
-        let wheel_up = over_chat && (self.wheel_pending.y > 0.0 || ctx.input(|i| i.smooth_scroll_delta.y > 0.0));
-        // the user scrolling cancels the "stay at the bottom" pin right away
-        if wheel_up {
-            self.bottom_until = None;
-        }
-        let go_bottom = self.bottom_until.is_some_and(|t| Instant::now() < t);
-        if go_bottom {
-            ctx.request_repaint();
-        }
+        let over_chat = ctx.pointer_hover_pos().is_some_and(|p| ui.max_rect().contains(p) && ctx.layer_id_at(p).is_none_or(|l| l.order <= egui::Order::Middle));
+        let wheel = if over_chat { ctx.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        // the floating bars grow and shrink smoothly, and so does the room left for them
+        let pad_bottom = motion::go(&ctx, egui::Id::unique("pad_bottom"), pad_bottom, Tuning::SNAP).0;
+        let pad_top = motion::go(&ctx, egui::Id::unique("pad_top"), pad_top, Tuning::SNAP).0;
+        self.scroller.pad = (pad_top, pad_bottom);
+        let offset = self.scroller.begin(wheel);
+        let area = egui::ScrollArea::vertical().id_salt(("msgs", &chat)).auto_shrink([false, false]).vertical_scroll_offset(offset);
         let bg_rect = if overlay { full } else { ui.available_rect_before_wrap() };
         self.chat_background(&ctx, &ui.painter().clone(), bg_rect, Some(&chat));
         if style::real_glass() {
@@ -2488,15 +2808,17 @@ impl App {
             // nothing scrolls above the floating header's top edge
             ui.set_clip_rect(clip_before.intersect(full.with_min_y(full.top() + 8.0)));
         }
-        let enter = fx::ease(self.chat_opened.elapsed().as_secs_f32() / self.anim_secs(0.22).max(0.001));
+        let enter = motion::curve(self.chat_opened.secs(), Tuning::new(0.30, 1.0));
+        let enter = if enter > 0.998 { 1.0 } else { enter };
         if enter < 1.0 {
             ctx.request_repaint();
         }
         let out = area.show(ui, |ui| {
             // a freshly opened chat fades in and slides in from the right
             ui.multiply_opacity(enter);
-            let slid = ui.max_rect().translate(Vec2::new((1.0 - enter) * 14.0, 0.0));
+            let slid = ui.max_rect().translate(Vec2::new((1.0 - enter) * 18.0, 0.0));
             ui.scope_builder(egui::UiBuilder::new().max_rect(slid), |ui| {
+            let origin = ui.cursor().min.y;
             ui.add_space(8.0 + pad_top);
             if self.has_more {
                 // older messages load by themselves when you get near the top
@@ -2505,10 +2827,38 @@ impl App {
             }
             let mut last_day = None;
             let mut skip_to = 0usize;
+            // Rows far away from what you see cost nothing but an addition: their size is taken
+            // from the last frame. (Anything that changed there is noticed when it comes near;
+            // the scroller keeps the picture still when that happens.)
+            let shape = (ui.available_width() as i32, self.zoom.to_bits(), self.compact);
+            if self.extent_for != shape {
+                self.extent_for = shape;
+                self.extents.clear();
+            }
+            self.extents.resize(msgs.len(), scroller::Extent::default());
+            let (seen_top, seen_bottom) = (ui.clip_rect().top() - 300.0, ui.clip_rect().bottom() + 300.0);
+            let mut skipped = 0.0;
+            let needed = self.scroller.needed(msgs.len(), |id| msgs.iter().position(|m| m.rowid == id));
             for (i, m) in msgs.iter().enumerate() {
                 if i < skip_to {
                     continue;
                 }
+                let y_start = ui.cursor().min.y + skipped;
+                let e = self.extents[i];
+                if e.row == m.rowid && e.count > 0 && (y_start + e.size < seen_top || y_start > seen_bottom) && !(e.guess && needed.contains(&i)) {
+                    if e.height > 0.0 {
+                        rows.extend(msgs[i..(i + e.count).min(msgs.len())].iter().map(|x| (x.rowid, y_start - origin + e.top, e.height)));
+                    }
+                    skipped += e.size;
+                    skip_to = i + e.count;
+                    continue;
+                }
+                if skipped > 0.0 {
+                    ui.add_space(std::mem::take(&mut skipped));
+                    // the day of the message before this one, for the date in between
+                    last_day = Local.timestamp_opt(msgs[i - 1].ts, 0).single().map(|d| d.date_naive());
+                }
+                self.extents[i] = Default::default();
                 let day = Local.timestamp_opt(m.ts, 0).single().map(|d| d.date_naive());
                 if day != last_day {
                     last_day = day;
@@ -2530,17 +2880,40 @@ impl App {
                 self.run_last = msgs.get(i + 1).is_none_or(|n| n.from_me != m.from_me || n.sender_name != m.sender_name || n.ts - m.ts > 300 || n.kind == "system");
                 if m.kind == "system" {
                     self.system_row(ui, m);
+                    self.extents[i] = scroller::Extent { row: m.rowid, count: 1, size: ui.cursor().min.y - y_start, ..Default::default() };
                     continue;
                 }
                 let alb = App::album_len(&msgs, i);
-                if alb > 0 && scroll_to.as_deref().is_none_or(|s| !msgs[i..i + alb].iter().any(|x| x.id == s)) {
+                if alb > 0 {
+                    let y0 = ui.cursor().min.y;
+                    let key = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        (m.rowid, alb, ui.available_width() as i32, self.zoom.to_bits()).hash(&mut h);
+                        for x in &msgs[i..i + alb] {
+                            (x.media_path.is_some(), x.thumb.is_some(), self.reactions.get(&x.id).map(|r| r.len()).unwrap_or(0)).hash(&mut h);
+                        }
+                        h.finish()
+                    };
+                    skip_to = i + alb;
+                    let known = self.row_h.get(&m.id).filter(|(k, _)| *k == key).map(|k| k.1);
+                    let h = known.unwrap_or(330.0);
+                    if !(known.is_none() && needed.contains(&i)) && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), h)).expand(300.0)) {
+                        ui.allocate_space(Vec2::new(ui.available_width(), h));
+                        self.extents[i] = scroller::Extent { row: m.rowid, count: alb, size: ui.cursor().min.y - y_start, top: y0 - y_start, height: h, guess: known.is_none() };
+                        rows.extend(msgs[i..i + alb].iter().map(|x| (x.rowid, y0 - origin, h)));
+                        continue;
+                    }
                     ui.add_space(8.0);
                     self.album_ui(ui, &ctx, &msgs[i..i + alb], is_group, &mut actions);
                     for x in &msgs[i..i + alb] {
                         self.reactions_row_for(ui, &ctx, x, &mut actions);
                     }
                     ui.add_space(2.0);
-                    skip_to = i + alb;
+                    let h = (ui.cursor().min.y - y0 - ui.spacing().item_spacing.y).max(0.0);
+                    self.row_h.insert(m.id.clone(), (key, h));
+                    self.extents[i] = scroller::Extent { row: m.rowid, count: alb, size: ui.cursor().min.y - y_start, top: y0 - y_start, height: h, guess: false };
+                    rows.extend(msgs[i..i + alb].iter().map(|x| (x.rowid, y0 - origin, h)));
                     continue;
                 }
                 // off-screen messages just take up their (remembered) height: only what you
@@ -2548,28 +2921,42 @@ impl App {
                 let key = {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                    (m.rowid, first, m.media_path.is_some(), m.thumb.is_some(), m.status, self.reactions.get(&m.id).map(|r| r.len()).unwrap_or(0), ui.available_width() as i32, self.zoom.to_bits()).hash(&mut h);
+                    (m.rowid, first, m.media_path.is_some(), m.thumb.is_some(), m.status, self.reactions.get(&m.id).map(|r| r.len()).unwrap_or(0), ui.available_width() as i32, self.zoom.to_bits(), self.ai.height_key(&m.id)).hash(&mut h);
                     h.finish()
                 };
-                if scroll_to.as_deref() != Some(&m.id)
-                    && let Some(&(k, h)) = self.row_h.get(&m.id)
-                    && k == key
-                    && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), h)).expand(300.0))
-                {
+                let known = self.row_h.get(&m.id).filter(|(k, _)| *k == key).map(|k| k.1);
+                let y0 = ui.cursor().min.y;
+                // never seen: a guess will do as long as it's far away (the scroller makes up for
+                // the difference once it's laid out)
+                let h = known.unwrap_or_else(|| scroller::guess(m, first));
+                if !(known.is_none() && needed.contains(&i)) && !ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), h)).expand(300.0)) {
                     ui.allocate_space(Vec2::new(ui.available_width(), h));
+                    self.extents[i] = scroller::Extent { row: m.rowid, count: 1, size: ui.cursor().min.y - y_start, top: y0 - y_start, height: h, guess: known.is_none() };
+                    rows.push((m.rowid, y0 - origin, h));
                     continue;
                 }
-                let y0 = ui.cursor().min.y;
+                let sized = self.bubble_w.contains_key(&m.id) || !m.from_me;
                 ui.add_space(if first { if self.compact { 4.0 } else { 8.0 } } else { if self.compact { 0.0 } else { 1.0 } });
-                let resp = self.bubble(ui, &ctx, m, is_group, max_bubble, first, &mut actions);
-                if scroll_to.as_deref() == Some(&m.id) {
-                    resp.scroll_to_me(Some(Align::Center));
-                }
+                self.bubble(ui, &ctx, m, is_group, max_bubble, first, &mut actions);
                 self.reactions_row_for(ui, &ctx, m, &mut actions);
                 ui.add_space(2.0);
-                let h = ui.cursor().min.y - y0 - ui.spacing().item_spacing.y;
-                self.row_h.insert(m.id.clone(), (key, h.max(0.0)));
+                let h = (ui.cursor().min.y - y0 - ui.spacing().item_spacing.y).max(0.0);
+                rows.push((m.rowid, y0 - origin, h));
+                match &self.vanish {
+                    // deleted: the ones below close the gap as it fades
+                    Some((_, id, t)) if *id == m.id => {
+                        let k = motion::smoothstep(0.35, 1.0, t.secs() / self.anim_secs(0.3).max(0.001));
+                        ui.add_space(-(h + ui.spacing().item_spacing.y) * k);
+                    }
+                    // (the first layout of an outgoing bubble uses a guessed width)
+                    _ if sized => {
+                        self.row_h.insert(m.id.clone(), (key, h));
+                        self.extents[i] = scroller::Extent { row: m.rowid, count: 1, size: ui.cursor().min.y - y_start, top: y0 - y_start, height: h, guess: false };
+                    }
+                    _ => {}
+                }
             }
+            ui.add_space(skipped);
             // they're typing: a bubble with bouncing dots grows in at the bottom of the chat
             let typing_k = self.anim_bool(&ctx, ("typing_bubble", &chat), self.typing.contains_key(&chat), 0.24);
             if typing_k > 0.01 {
@@ -2598,7 +2985,7 @@ impl App {
                         self.paint_avatar(ui, egui::pos2(row.left() + 14.0 + 16.0, full.top() + 15.0), 15.0, &pj, &n, false);
                     }
                 }
-                let k = fx::ease_back(typing_k);
+                let k = motion::go(&ctx, egui::Id::unique(("typing_pop", &chat)), if self.typing.contains_key(&chat) { 1.0 } else { 0.0 }, Tuning::new(0.38, 0.62)).0.max(0.0);
                 let r = egui::Rect::from_min_size(full.left_bottom() - Vec2::new(0.0, full.height() * k), full.size() * k.max(0.01));
                 let p = ui.painter();
                 let lk = look();
@@ -2627,31 +3014,19 @@ impl App {
                 }
             }
             ui.add_space(10.0 + pad_bottom);
-            if go_bottom {
-                ui.scroll_to_cursor(Some(Align::BOTTOM));
-            }
             });
         });
         ui.set_clip_rect(clip_before);
-        // after older messages were added on top: keep the same messages under the cursor
-        if let Some((old_h, old_off)) = self.prepend_fix.take() {
-            self.scroll_set = Some(old_off + (out.content_size.y - old_h).max(0.0));
-            ctx.request_discard("keep scroll position after loading older messages");
-        } else if self.has_more
-            && out.state.clamped_offset().y < 300.0
-            && !go_bottom
-            && !self.at_bottom
-            && (wheel_up || (over_chat && ctx.dragged_id().is_some()))
-            && out.content_size.y > out.inner_rect.height()
-            && scroll_to.is_none()
-        {
-            load_older = true;
-            self.prepend_fix = Some((out.content_size.y, out.state.clamped_offset().y));
+        // whatever changed its height, the message you're looking at stays where it is
+        if self.scroller.laid(&rows, out.content_size.y, out.inner_rect.height(), out.state.clamped_offset().y) {
+            ctx.request_discard("message list position");
         }
-        // track "scrolled to bottom" for the jump button
-        let off = out.state.clamped_offset().y;
-        let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
-        self.at_bottom = max - off < 40.0;
+        if self.scroller.moving() || wheel != 0.0 {
+            ctx.request_repaint();
+        }
+        // older messages load long before you get to them
+        let load_older = self.has_more && !ctx.will_discard() && self.scroller.wants_older();
+        self.at_bottom = self.scroller.at_bottom();
         if self.at_bottom {
             self.new_below = 0;
         }
@@ -2682,6 +3057,7 @@ impl App {
         self.msgs = msgs;
         if load_older {
             self.load_older();
+            ctx.request_repaint();
         }
         self.run_actions(&ctx, &chat, actions);
     }
@@ -2698,9 +3074,23 @@ impl App {
         // Outgoing bubbles are right-aligned using last frame's measured width (egui is single-pass).
         let known_w = self.bubble_w.get(&m.id).copied();
         // incoming / other new messages: rise + fade in
-        let appear = self.appear.get(&m.id).map(|t| fx::ease(t.elapsed().as_secs_f32() / self.anim_secs(0.28).max(0.001))).unwrap_or(1.0);
-        if appear < 1.0 {
-            ctx.request_repaint();
+        // new messages: they blow up like a drop out of their own corner
+        let born = self.appear.get(&m.id).map(|t| t.secs()).filter(|t| *t < 1.5);
+        let (appear, mut size) = match born {
+            Some(t) => {
+                ctx.request_repaint();
+                let k = motion::curve(t, Tuning::new(0.42, 0.66));
+                (motion::smoothstep(0.0, 0.5, k), 0.55 + 0.45 * k)
+            }
+            None => (1.0, 1.0),
+        };
+        // the message whose menu is open comes forward a little
+        let lifted = self.msg_menu.as_ref().is_some_and(|x| x.id == m.id);
+        if lifted || self.last_lifted.as_ref() == Some(&m.id) {
+            if lifted {
+                self.last_lifted = Some(m.id.clone());
+            }
+            size += 0.035 * motion::go(ctx, egui::Id::unique(("lifted", &m.id)), if lifted { 1.0 } else { 0.0 }, Tuning::new(0.36, 0.60)).0;
         }
         // own sent messages: fly out of the send button (see fx::fly_copy / fly_extras)
         let style = self.send_anim;
@@ -2716,7 +3106,7 @@ impl App {
         let gone = match &self.vanish {
             Some((_, id, t)) if *id == m.id => {
                 ctx.request_repaint();
-                fx::ease(t.elapsed().as_secs_f32() / self.anim_secs(0.3).max(0.001))
+                motion::smoothstep(0.0, 0.8, t.secs() / self.anim_secs(0.3).max(0.001))
             }
             _ => 0.0,
         };
@@ -2744,8 +3134,8 @@ impl App {
                 }
             }
             let inner = ui.vertical(|ui| {
-                ui.add_space((1.0 - appear) * 14.0);
-                self.bubble_frame(ui, ctx, m, is_group, max_w, first, flash, actions)
+                let corner = |r: &egui::InnerResponse<()>| if m.from_me { r.response.rect.right_bottom() } else { r.response.rect.left_bottom() };
+                flow::scaled(ui, size, corner, |ui| self.bubble_frame(ui, ctx, m, is_group, max_w, first, flash, actions))
             });
             let r = inner.inner;
             let w = r.response.rect.width();
@@ -2770,9 +3160,9 @@ impl App {
                     let acc = (acc + dx).max(0.0);
                     if acc >= 80.0 {
                         actions.push(Action::Reply(m.id.clone()));
-                        self.swipe = Some((m.id.clone(), -10_000.0, Instant::now()));
+                        self.swipe = Some((m.id.clone(), -10_000.0, Moment::now()));
                     } else if acc > -1.0 {
-                        self.swipe = Some((m.id.clone(), acc, Instant::now()));
+                        self.swipe = Some((m.id.clone(), acc, Moment::now()));
                     }
                 }
             }
@@ -2798,7 +3188,7 @@ impl App {
             if r.response.contains_pointer() && ctx.input(|i| i.pointer.secondary_clicked()) {
                 ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
                 let at = ctx.pointer_latest_pos().unwrap_or(r.response.rect.center());
-                self.msg_menu = Some(msgops::MsgMenu { id: m.id.clone(), at, opened: Instant::now() });
+                self.msg_menu = Some(msgops::MsgMenu { id: m.id.clone(), at, opened: Moment::now() });
             }
             r.response
         })
@@ -2914,14 +3304,16 @@ impl App {
                         actions.push(Action::JumpTo(q.clone()));
                     }
                     if inline_time {
-                        // reserve room for the time at the end of the last line
-                        let pad = "\u{00A0}".repeat(((footer_w + 6.0) / 3.9).ceil() as usize);
+                        // room for the time at the end of the last line (space, not characters:
+                        // those used to be selected and copied along with the message)
+                        let tail = footer_w + 8.0;
                         if m.kind == "deleted" {
-                            ui.label(RichText::new(format!("This message was deleted{pad}")).italics().color(MUTED()));
+                            let r = ui.add(egui::Label::new(RichText::new("This message was deleted").italics().color(MUTED())).selectable(false));
+                            ui.expand_to_include_rect(egui::Rect::from_min_size(r.rect.min, Vec2::new(r.rect.width() + tail, r.rect.height())));
                         } else {
                             self.link_card(ui, ctx, m);
                             let t = self.with_mentions(&m.text);
-                            self.rich_text(ui, &format!("{t}{pad}"), 15.0);
+                            self.text_and_translation(ui, &m.id, t.trim_end(), tail);
                         }
                     } else {
                         self.bubble_body(ui, ctx, m, actions);
@@ -3123,6 +3515,9 @@ impl App {
                 if self.downloads.contains(&m.id) {
                     ui.put(egui::Rect::from_center_size(resp.rect.center(), Vec2::splat(24.0)), egui::Spinner::new());
                 }
+                if m.kind == "image" {
+                    self.media_rects.insert(m.id.clone(), resp.rect);
+                }
                 if resp.clicked() {
                     if waiting {
                         actions.push(Action::Download(m.id.clone(), false, true));
@@ -3252,6 +3647,34 @@ impl App {
     }
 }
 
+/// Text about to go to the clipboard: names in mentions are held together by non-breaking
+/// spaces, which other apps should get as normal ones; and a selection of nothing but blanks
+/// must not wipe what you copied before.
+struct CleanCopies;
+
+impl egui::Plugin for CleanCopies {
+    fn debug_name(&self) -> &'static str {
+        "litewa clean copies"
+    }
+
+    // (selected text is only put on the clipboard after the whole frame was drawn)
+    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
+        output.platform_output.commands.retain_mut(|c| match c {
+            egui::OutputCommand::CopyText(t) => {
+                if t.contains('\u{a0}') {
+                    *t = t.replace('\u{a0}', " ");
+                }
+                t.truncate(t.trim_end().len());
+                #[cfg(feature = "demo")]
+                eprintln!("COPY {t:?}");
+                // the demo must not touch the real clipboard
+                !t.is_empty() && !cfg!(feature = "demo")
+            }
+            _ => true,
+        });
+    }
+}
+
 /// Image on the clipboard → temporary PNG for the attachment preview.
 fn paste_image() -> Option<PathBuf> {
     let mut cb = arboard::Clipboard::new().ok()?;
@@ -3327,6 +3750,8 @@ enum Action {
     Download(String, bool, bool),
     Open(String),
     Copy(String),
+    Translate(String),
+    HideTranslation(String),
     /// open a chat with this person (sender name / avatar clicked)
     Person(String),
     StickerInfo(String),
@@ -3536,6 +3961,10 @@ pub(crate) fn setup_fonts(ctx: &egui::Context, scale: f32) {
     // headings follow the app font; only people's names use the "Names" font
     if f_ui.is_some() && fonts.font_data.contains_key("user-ui") {
         bold_fam.insert(0, "user-ui".into());
+        // the same font's bold file, if it has one (else headings and *bold* came out regular)
+        if custom(&mut fonts, "user-ui-bold", &f_ui.as_deref().and_then(bold_sibling)) {
+            bold_fam.insert(0, "user-ui-bold".into());
+        }
     }
     let mut name_fam = bold_fam.clone();
     if custom(&mut fonts, "user-name", &f_name) {
@@ -3559,6 +3988,18 @@ pub(crate) fn setup_fonts(ctx: &egui::Context, scale: f32) {
     ctx.set_fonts(fonts);
 }
 
+/// "arial.ttf" → "arialbd.ttf", "Inter-Regular.ttf" → "Inter-Bold.ttf", …
+fn bold_sibling(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    let (stem, ext) = (p.file_stem()?.to_str()?, p.extension()?.to_str()?);
+    let base = stem.trim_end_matches("Regular").trim_end_matches("regular").trim_end_matches(['-', '_', ' ']);
+    ["bd", "b", "-SemiBold", "-Bold", "-bold", "_bold", " Bold", "Bold"]
+        .iter()
+        .map(|end| p.with_file_name(format!("{base}{end}.{ext}")))
+        .find(|q| q.is_file())
+        .map(|q| q.to_string_lossy().to_string())
+}
+
 /// Font for message text (can differ from the app font).
 pub(crate) fn msgf(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("msg".into()))
@@ -3580,7 +4021,7 @@ fn apply_visuals(ctx: &egui::Context) {
     v.panel_fill = BG();
     let lk = look();
     // menus and dialogs stay opaque (Glass panels are see-through, menus mustn't be)
-    v.window_fill = if style::style() == 1 { if light() { Color32::from_rgb(0xf6, 0xf4, 0xff) } else { Color32::from_rgb(0x1e, 0x1b, 0x36) } } else { HEADER() };
+    v.window_fill = style::popup_fill();
     v.window_stroke = Stroke::new(lk.outline.max(1.0), LINE());
     v.window_corner_radius = CornerRadius::same(lk.card.max(4) + 2);
     if lk.hard_shadow > 0.0 {

@@ -67,7 +67,7 @@ impl App {
                 egui::Spinner::new().size(36.0).color(Color32::WHITE).paint_at(ui, egui::Rect::from_center_size(r.center(), Vec2::splat(36.0)));
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        ctx.request_repaint();
         r
     }
 

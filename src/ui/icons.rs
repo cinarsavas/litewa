@@ -110,3 +110,6 @@ pub const CHECK_SQUARE: &str = "\u{E186}";
 pub const LIGHTNING: &str = "\u{E2DE}";
 pub const GAUGE: &str = "\u{E628}";
 pub const CHAT_TEXT: &str = "\u{E17A}";
+pub const MONITOR: &str = "\u{E32E}";
+pub const TRANSLATE: &str = "\u{E4A2}";
+pub const HAND: &str = "\u{E298}";

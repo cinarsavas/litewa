@@ -38,6 +38,7 @@ use super::rtcp::{
 use super::rtp::RTP_PAYLOAD_TYPE_MLOW_RED;
 use super::rtp::{
     RTP_PAYLOAD_TYPE_APP_DATA, RTP_PAYLOAD_TYPE_H264, VIDEO_CLOCK_RATE, VIDEO_TS_STRIDE_15FPS,
+    plain_rtp_payload, split_whatsapp_audio_piggyback,
     parse_rtp_header,
 };
 use super::session::{
@@ -68,12 +69,22 @@ const PLAYOUT_MS: Millis = 20;
 const APP_DATA_RETRANSMIT_MS: Millis = 50;
 const APP_DATA_RETRANSMIT_COUNT: u8 = 10;
 const MAX_PENDING_REACTIONS: usize = 64;
+/// LiteWA: turns one Opus packet into 16 kHz mono.
+pub type OpusDecode = Box<dyn FnMut(&[u8]) -> Vec<i16> + Send>;
+/// LiteWA: makes an Opus decoder; set by the app, which has one for voice messages anyway.
+pub static OPUS_DECODER: std::sync::OnceLock<fn() -> OpusDecode> = std::sync::OnceLock::new();
+
 /// 20ms @ 16kHz: samples drained to the speaker per playout tick.
 #[cfg(feature = "voip-mlow")]
 const PLAYOUT_DRAIN: usize = 320;
-/// ~150ms latency ceiling; a burst past this resyncs (drops oldest) instead of lagging.
+/// ~300ms latency ceiling; a burst past this resyncs (drops oldest) instead of lagging.
+/// (LiteWA: was 150ms, which cut words out of every burst. `PLAYOUT_RELAX` now brings the
+/// latency back down gently instead.)
 #[cfg(feature = "voip-mlow")]
-const PLAYOUT_CAP: usize = 2400;
+const PLAYOUT_CAP: usize = 4800;
+/// Above this fill level each tick shortens the buffer by one pitch period.
+#[cfg(feature = "voip-mlow")]
+const PLAYOUT_RELAX: usize = 2560;
 /// Prebuffer target: prime playout until the jitter buffer holds two 60ms peer frames, so the
 /// steady-state buffer never drains below one frame (a 60ms cushion that absorbs the relay's
 /// inter-arrival jitter). Priming to a single frame is a zero cushion: that one frame drains away
@@ -635,6 +646,10 @@ struct PcmAudioState {
     /// Reused codec output before SRTP copies it into the protected packet.
     encoded: Vec<u8>,
     jitter: VecDeque<i16>,
+    /// LiteWA: fills in for lost and late packets.
+    conceal: crate::voip::conceal::Conceal,
+    /// LiteWA: for plain Opus packets, once one arrives
+    opus: Option<OpusDecode>,
     /// Playout emits silence (without draining) while the jitter buffer fills to `PLAYOUT_TARGET`, so
     /// a late packet costs one re-prime instead of a silence gap every 20ms tick. Re-armed on underrun.
     priming: bool,
@@ -787,6 +802,8 @@ pub struct CallEngine {
     /// Peer device orientation (0..3, ×90°) from the last `<video device_orientation>`; stamped on
     /// every reassembled inbound AU so the sink can rotate.
     peer_video_orientation: u8,
+    /// voice packets that didn't decrypt so far (logged once, a call used to go silent quietly)
+    unreadable_audio: u32,
     outbox: VecDeque<Output>,
 }
 
@@ -895,6 +912,8 @@ impl CallEngine {
                     scratch: Vec::with_capacity(config.audio.format.samples_per_frame as usize),
                     encoded: Vec::with_capacity(MLOW_ENCODED_CAPACITY),
                     jitter: VecDeque::new(),
+                    conceal: Default::default(),
+                    opus: None,
                     priming: true,
                     priming_ticks: 0,
                 }),
@@ -927,6 +946,7 @@ impl CallEngine {
             group: None,
             media,
             peer_video_orientation: 0,
+            unreadable_audio: 0,
             outbox: VecDeque::new(),
         })
     }
@@ -1570,6 +1590,7 @@ impl CallEngine {
         ) {
             Some(mut v) => {
                 v.send_gated = send_gated;
+                v.pipe.adopt_recv_state(&mut m.pipe);
                 m.video = Some(v);
                 true
             }
@@ -1753,7 +1774,25 @@ impl CallEngine {
                 let frame = if let Some(frame) = group_frame {
                     frame
                 } else if let Some(pcm) = m.pcm.as_mut() {
-                    drain_playout(&mut pcm.jitter, &mut pcm.priming, &mut pcm.priming_ticks)
+                    // a phone that sends 120 ms at a time needs that much more in reserve
+                    let extra = pcm.decoder.last_packet_samps().saturating_sub(MIC_FRAME_SAMPLES);
+                    if pcm.jitter.len() > PLAYOUT_RELAX + 2 * extra {
+                        crate::voip::conceal::squeeze(&mut pcm.jitter);
+                    }
+                    let had = pcm.jitter.len().min(PLAYOUT_CAP);
+                    let mut frame = if pcm.priming
+                        && pcm.jitter.len() < PLAYOUT_TARGET + 2 * extra
+                        && pcm.priming_ticks < MAX_PRIME_TICKS
+                        && extra > 0
+                    {
+                        pcm.priming_ticks += u32::from(!pcm.jitter.is_empty());
+                        vec![0; PLAYOUT_DRAIN]
+                    } else {
+                        drain_playout(&mut pcm.jitter, &mut pcm.priming, &mut pcm.priming_ticks)
+                    };
+                    let real = (had - pcm.jitter.len().min(had)).min(frame.len());
+                    pcm.conceal.finish(&mut frame, real);
+                    frame
                 } else {
                     Vec::new()
                 };
@@ -2069,30 +2108,47 @@ impl CallEngine {
             return;
         };
         if wire_header.payload_type == RTP_PAYLOAD_TYPE_H264 {
-            // A PT-97 packet with no ACTIVE video plane (not negotiated, or after a downgrade) is
-            // dropped. The pipe still advances its recv ROC on drop-free packets it never sees, but
-            // an inactive plane simply ignores them.
-            if let Some(v) = m.video.as_mut().filter(|v| v.active)
-                && let Some((header, completed)) = v.pipe.unprotect_video_packet(pkt)
-            {
-                v.reception.observe(
-                    header.ssrc,
-                    header.sequence_number,
-                    header.timestamp,
-                    now,
-                    VIDEO_CLOCK_RATE,
-                );
-                for au in completed {
-                    let keyframe = au_is_keyframe(&au);
-                    self.outbox.push_back(Output::VideoPlayout(VideoFrame {
-                        data: au,
-                        keyframe,
-                        orientation: self.peer_video_orientation,
-                        sender: None,
-                        device: None,
-                        pid: None,
-                    }));
+            // In a video call a WhatsApp phone puts its voice inside its video packets. It is taken
+            // out here, whether or not we show the picture, and played like any other voice.
+            let mut carried = None;
+            match m.video.as_mut() {
+                Some(v) if v.active => {
+                    if let Some((header, completed, audio)) = v.pipe.unprotect_video_packet_split(pkt)
+                    {
+                        v.reception.observe(
+                            header.ssrc,
+                            header.sequence_number,
+                            header.timestamp,
+                            now,
+                            VIDEO_CLOCK_RATE,
+                        );
+                        for au in completed {
+                            let keyframe = au_is_keyframe(&au);
+                            self.outbox.push_back(Output::VideoPlayout(VideoFrame {
+                                data: au,
+                                keyframe,
+                                orientation: self.peer_video_orientation,
+                                sender: None,
+                                device: None,
+                                pid: None,
+                            }));
+                        }
+                        carried = audio;
+                    }
                 }
+                Some(v) => {
+                    if let Some((_, mut payload)) = v.pipe.unprotect_without_picture(pkt) {
+                        carried = split_whatsapp_audio_piggyback(pkt, &mut payload);
+                    }
+                }
+                None => {
+                    if let Some((_, mut payload)) = m.pipe.unprotect_video_without_plane(pkt) {
+                        carried = split_whatsapp_audio_piggyback(pkt, &mut payload);
+                    }
+                }
+            }
+            if let Some(audio) = carried {
+                self.on_carried_audio(now, &audio);
             }
             return;
         }
@@ -2101,9 +2157,46 @@ impl CallEngine {
             .format
             .accepts_rtp_payload_type(wire_header.payload_type)
         {
+            // the peer's video error correction and resends; they carry its voice as well
+            let carried = m
+                .pipe
+                .unprotect_auxiliary(pkt)
+                .and_then(|(_, mut payload)| split_whatsapp_audio_piggyback(pkt, &mut payload));
+            if let Some(audio) = carried {
+                self.on_carried_audio(now, &audio);
+            }
             return;
         }
         let Some((header, payload)) = m.pipe.unprotect_audio(pkt) else {
+            self.unreadable_audio += 1;
+            if self.unreadable_audio == 50 {
+                log::warn!("voice packets that can't be decrypted are arriving (wrong key or device)");
+            }
+            return;
+        };
+        self.on_audio_rtp(now, header, payload);
+    }
+
+    /// A voice packet the peer carried inside another of its packets, which was authenticated and
+    /// decrypted as a whole: plain RTP from here on.
+    fn on_carried_audio(&mut self, now: Millis, packet: &[u8]) {
+        let (Some(header), Some(payload)) = (parse_rtp_header(packet), plain_rtp_payload(packet))
+        else {
+            return;
+        };
+        let Some(m) = self.media.as_mut() else {
+            return;
+        };
+        if !m.audio.format.accepts_rtp_payload_type(header.payload_type)
+            || !m.pipe.accept_carried_audio(&header)
+        {
+            return;
+        }
+        self.on_audio_rtp(now, header, payload.to_vec());
+    }
+
+    fn on_audio_rtp(&mut self, now: Millis, header: crate::voip::rtp::RtpHeader, payload: Vec<u8>) {
+        let Some(m) = self.media.as_mut() else {
             return;
         };
         m.audio_reception.observe(
@@ -2119,6 +2212,24 @@ impl CallEngine {
             _ => payload,
         };
         let codec = m.audio.format.inbound_codec(header.payload_type, &encoded);
+        #[cfg(feature = "voip-mlow")]
+        if m.audio.io == AudioIo::Pcm
+            && codec == AudioCodec::Opus
+            && let Some(make) = OPUS_DECODER.get()
+            && let Some(pcm) = m.pcm.as_mut()
+        {
+            // LiteWA: some phones switch to plain Opus in the middle of a call
+            if pcm.conceal.arrived(header.sequence_number).is_some() {
+                let mut packet = encoded.to_vec();
+                if super::audio::depacketize_opus_from_mlow(&mut packet).is_ok() {
+                    let samples = pcm.opus.get_or_insert_with(make)(&packet);
+                    crate::voip::conceal::append(&mut pcm.jitter, &samples, false);
+                    let extra = pcm.jitter.len().saturating_sub(PLAYOUT_CAP);
+                    pcm.jitter.drain(..extra);
+                }
+            }
+            return;
+        }
         #[cfg(feature = "voip-mlow")]
         if m.audio.io == AudioIo::Pcm && codec == AudioCodec::Opus {
             self.outbox
@@ -2153,9 +2264,25 @@ impl CallEngine {
         pcm.decoder
             .set_redundancy(i32::from(header.payload_type == RTP_PAYLOAD_TYPE_MLOW_RED));
         #[cfg(feature = "voip-mlow")]
-        for s in pcm.decoder.decode(&encoded) {
-            pcm.jitter
-                .push_back((s * 32767.0).clamp(-32768.0, 32767.0) as i16);
+        {
+            // LiteWA: late packets used to be played out of order, lost ones left a hole
+            let Some(missing) = pcm.conceal.arrived(header.sequence_number) else {
+                return;
+            };
+            // an empty buffer means the hole was already covered while it played
+            let fill = missing > 0 && !pcm.priming && !pcm.jitter.is_empty();
+            if fill {
+                // (packets hold 20 to 120 ms, whatever the phone chose)
+                let each = pcm.decoder.last_packet_samps().clamp(320, MIC_FRAME_SAMPLES);
+                crate::voip::conceal::fill(&mut pcm.jitter, missing.min(2) * each);
+            }
+            let decoded: Vec<i16> = pcm
+                .decoder
+                .decode(&encoded)
+                .into_iter()
+                .map(|s| (s * 32767.0).clamp(-32768.0, 32767.0) as i16)
+                .collect();
+            crate::voip::conceal::append(&mut pcm.jitter, &decoded, fill);
         }
         // Bound the buffer on the feed side too: a burst of inbound packets arriving between two 20ms
         // playout ticks must not grow `jitter` without limit (drain_playout's cap only runs on a
@@ -4952,6 +5079,139 @@ mod tests {
         eng.handle_input(6, Input::MicFrame(&tone));
         let (outs, _) = drain(&mut eng);
         assert_eq!(count_transmits(&outs), 1);
+    }
+
+    /// The peer's audio SSRC: the relay stream slot 0 of its participant id.
+    fn peer_audio_ssrc() -> u32 {
+        ssrc::derive_wasm_participant_ssrc(
+            "CID",
+            &ssrc::format_e2e_srtp_participant_id(PEER_LID),
+            0,
+        )
+    }
+
+    /// Real MLOW frames of a tone, the way the peer's encoder makes them.
+    fn mlow_tone_frames(count: u32) -> Vec<Vec<u8>> {
+        let mut encoder = MlowEncoder::new();
+        (0..count)
+            .map(|n| {
+                let tone: Vec<f32> = (0..SAMPLES as usize)
+                    .map(|i| 0.3 * ((i as f32 + (n * SAMPLES) as f32) * 0.07).sin())
+                    .collect();
+                encoder.encode(&tone).expect("mlow encode")
+            })
+            .collect()
+    }
+
+    /// One of the peer's audio packets as its audio stream hands it to a video packet: plain RTP,
+    /// no SRTP and no tag of its own, because the carrier's protection covers it.
+    fn plain_peer_audio(payload_type: u8, seq: u16, payload: &[u8]) -> Vec<u8> {
+        let mut packet = crate::voip::rtp::encode_rtp_header(&crate::voip::rtp::RtpHeader {
+            marker: false,
+            payload_type,
+            sequence_number: seq,
+            timestamp: u32::from(seq) * SAMPLES,
+            ssrc: peer_audio_ssrc(),
+            extension_word: None,
+            video_extension: None,
+        });
+        packet.extend_from_slice(payload);
+        packet
+    }
+
+    /// A packet from the peer carrying `audio` piggybacked behind `media`, protected the way its
+    /// stack protects it: one SRTP keystream and one tag over the whole payload, audio included.
+    fn peer_packet_carrying_audio(
+        payload_type: u8,
+        ssrc: u32,
+        seq: u16,
+        media: &[u8],
+        audio: &[u8],
+    ) -> Vec<u8> {
+        use crate::voip::e2e_srtp::{crypt_payload, derive_e2e_keys};
+        use crate::voip::rtp::VIDEO_MEDIA_FRAME_INFO_IDR;
+        use crate::voip::warp::append_warp_mi_tag;
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let keys = derive_e2e_keys(&call_key, &ssrc::format_e2e_srtp_participant_id(PEER_LID))
+            .expect("peer keys");
+        let [high, low] = u16::try_from(media.len())
+            .expect("media fits")
+            .to_be_bytes();
+        let mut packet = vec![0x90, 0x80 | payload_type];
+        packet.extend_from_slice(&seq.to_be_bytes());
+        packet.extend_from_slice(&(u32::from(seq) * VIDEO_TS_STRIDE_15FPS).to_be_bytes());
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        // 0xdebe, two words: the frame info of an upright IDR, then the audio piggyback element.
+        packet.extend_from_slice(&[
+            0xde,
+            0xbe,
+            0,
+            2,
+            0x30,
+            VIDEO_MEDIA_FRAME_INFO_IDR,
+            0x71,
+            high,
+            low,
+            0,
+            0,
+            0,
+        ]);
+        let plain = [media, audio].concat();
+        packet.extend_from_slice(&crypt_payload(&keys, ssrc, seq, 0, &plain));
+        append_warp_mi_tag(&keys.auth_key, &packet, 0, WARP_MI_TAG_LEN)
+    }
+
+    /// LiteWA: how loud a call gets when `packets` come in 60 ms apart.
+    fn heard(eng: &mut CallEngine, packets: Vec<Vec<u8>>) -> u16 {
+        eng.start(0, 0);
+        let _ = drain(eng);
+        let mut peak = 0u16;
+        for (n, p) in packets.iter().enumerate() {
+            let t = 100 + 60 * n as u64;
+            eng.handle_input(t, Input::RelayPacket(p));
+            for k in 0..3 {
+                eng.handle_input(t + 20 * k, Input::Timeout);
+            }
+            loop {
+                match eng.poll_output() {
+                    Output::Timeout(_) => break,
+                    Output::Playout(f) => {
+                        peak = peak.max(f.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        peak
+    }
+
+    // A friend whose voice only came inside her video, on the separate payload type: silence.
+    #[test]
+    fn voice_inside_video_packets_is_heard_with_and_without_our_video() {
+        for video in [false, true] {
+            for (carrier_type, slot) in [(RTP_PAYLOAD_TYPE_H264, 2u32), (100, 5)] {
+                let mut eng = engine(true);
+                if video {
+                    assert!(eng.enable_video());
+                }
+                let packets = mlow_tone_frames(12)
+                    .iter()
+                    .enumerate()
+                    .map(|(n, f)| {
+                        let n = n as u16 + 1;
+                        peer_packet_carrying_audio(
+                            carrier_type,
+                            peer_audio_ssrc() ^ slot,
+                            n,
+                            &[0x65, 1, 2, 3],
+                            &plain_peer_audio(122, n, f),
+                        )
+                    })
+                    .collect();
+                let peak = heard(&mut eng, packets);
+                assert!(peak > 2000, "video {video}, carrier {carrier_type}: peak {peak}");
+            }
+        }
     }
 
     #[test]

@@ -5,11 +5,14 @@ use super::*;
 
 /// Points per wheel notch.
 const NOTCH: f32 = 60.0;
-/// Time constant of the scroll easing (seconds).
-const EASE: f32 = 0.085;
+/// Stiffness of the scroll spring (1/s): higher follows the wheel more tightly.
+const STIFF: f32 = 21.0;
 
 impl App {
     pub(super) fn input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.clock.begin(ctx, raw);
+        #[cfg(feature = "demo")]
+        demo::drive(ctx, raw);
         let mut events = std::mem::take(&mut raw.events);
         let mut out = Vec::with_capacity(events.len());
         for e in events.drain(..) {
@@ -26,9 +29,11 @@ impl App {
                     // changing direction cancels what's left of the old scroll
                     if d.y * self.wheel_pending.y < 0.0 {
                         self.wheel_pending.y = 0.0;
+                        self.wheel_vel.y = 0.0;
                     }
                     if d.x * self.wheel_pending.x < 0.0 {
                         self.wheel_pending.x = 0.0;
+                        self.wheel_vel.x = 0.0;
                     }
                     self.wheel_pending += d;
                 }
@@ -49,13 +54,22 @@ impl App {
         }
         // feed out a slice of the pending scroll every frame
         if self.wheel_pending != Vec2::ZERO {
-            let dt = raw.predicted_dt.clamp(1.0 / 240.0, 1.0 / 20.0);
-            let k = 1.0 - (-dt / EASE).exp();
-            let mut step = self.wheel_pending * k;
-            if self.wheel_pending.length() < 1.0 {
-                step = self.wheel_pending;
+            // Critically damped spring on the real frame time: speed builds up and dies away
+            // smoothly, notches in a row melt into one motion, at any refresh rate.
+            let dt = self.wheel_at.secs();
+            let dt = if dt > 0.1 { motion::period() } else { dt.clamp(0.0005, 0.05) };
+            self.wheel_at = Moment::now();
+            let left = self.wheel_pending;
+            let k = (left * STIFF - self.wheel_vel) * dt;
+            let e = (-STIFF * dt).exp();
+            let mut next = (left + k) * e;
+            self.wheel_vel = (self.wheel_vel + k * STIFF) * e;
+            if next.length() < 0.3 && self.wheel_vel.length() < 20.0 {
+                next = Vec2::ZERO;
+                self.wheel_vel = Vec2::ZERO;
             }
-            self.wheel_pending -= step;
+            let step = left - next;
+            self.wheel_pending = next;
             out.push(egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: step,

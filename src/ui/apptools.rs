@@ -72,6 +72,9 @@ pub(super) fn spell() -> Option<&'static Spell> {
     None
 }
 
+/// Size of emoji in the message box.
+const COMPOSER_EMOJI: f32 = 20.0;
+
 /// Layouter for the composer: red squiggles under misspelled words.
 pub(super) fn spell_layout(ui: &egui::Ui, text: &str, wrap: f32, enabled: bool) -> Arc<egui::Galley> {
     use egui::text::{LayoutJob, TextFormat};
@@ -79,9 +82,6 @@ pub(super) fn spell_layout(ui: &egui::Ui, text: &str, wrap: f32, enabled: bool) 
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let normal = TextFormat { font_id: font.clone(), color: TEXT(), ..Default::default() };
-    // emoji are drawn in colour on top afterwards (see paint_composer_emoji): the font's
-    // black-and-white glyph only holds the place
-    let hidden = TextFormat { color: Color32::TRANSPARENT, ..normal.clone() };
     let has_emoji = text.chars().any(|c| (c as u32) >= 0x2190);
     let sp = if enabled { spell() } else { None };
     if sp.is_none() && !has_emoji {
@@ -106,7 +106,8 @@ pub(super) fn spell_layout(ui: &egui::Ui, text: &str, wrap: f32, enabled: bool) 
     for g in text.graphemes(true) {
         if has_emoji && picker::maybe_emoji(g) {
             flush(&mut job, &mut word);
-            job.append(g, 0.0, hidden.clone());
+            // room for the colour picture, which paint_composer_emoji draws on top
+            picker::append_emoji(ui, &mut job, g, &normal, COMPOSER_EMOJI);
             continue;
         }
         for c in g.chars() {
@@ -130,24 +131,16 @@ impl App {
             return;
         }
         use unicode_segmentation::UnicodeSegmentation;
-        let ctx = ui.ctx().clone();
         let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
-        let mut ci = 0usize;
+        let mut at = 0usize;
+        let mut emoji = vec![];
         for g in text.graphemes(true) {
-            let n = g.chars().count();
             if picker::maybe_emoji(g) {
-                let a = galley.pos_from_cursor(egui::text::CCursor::new(ci));
-                let b = galley.pos_from_cursor(egui::text::CCursor::new(ci + n));
-                let h = a.height();
-                let w = if (b.center().y - a.center().y).abs() < 1.0 { (b.left() - a.left()).max(h * 0.9) } else { h };
-                let sz = h.min(w + 1.0).max(h * 0.8);
-                let c = pos + Vec2::new(a.left() + w / 2.0, a.center().y);
-                if let Some(t) = self.emoji_tex(&ctx, g) {
-                    p.image(t.id(), egui::Rect::from_center_size(c, Vec2::splat(sz)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                }
+                emoji.push((at, g.to_string()));
             }
-            ci += n;
+            at += g.chars().count();
         }
+        self.paint_emoji(&p, &ui.ctx().clone(), &emoji, galley, pos, COMPOSER_EMOJI);
     }
 }
 
@@ -206,7 +199,7 @@ impl App {
         // auto-lock after being idle
         let ctx = ui.ctx().clone();
         if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
-            self.last_input = Instant::now();
+            self.last_input = Moment::now();
         }
         if self.app_lock.is_some() && self.lock_minutes > 0 && !self.locked && self.last_input.elapsed() > Duration::from_secs(self.lock_minutes as u64 * 60) {
             self.locked = true;
@@ -219,7 +212,7 @@ impl App {
         paint_wallpaper(&ctx, ui.painter(), r, self.wallpaper);
         let mut unlock = false;
         egui::Area::new(egui::Id::unique("lock")).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(&ctx, |ui| {
-            egui::Frame::new().fill(HEADER()).corner_radius(18).stroke(Stroke::new(1.0, LINE())).inner_margin(Margin::same(28)).show(ui, |ui| {
+            egui::Frame::new().fill(style::popup_fill()).corner_radius(18).stroke(Stroke::new(1.0, LINE())).inner_margin(Margin::same(28)).show(ui, |ui| {
                 ui.set_width(300.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(icons::LOCK).font(icof(40.0)).color(ACCENT()));
@@ -243,7 +236,7 @@ impl App {
             if self.app_lock.as_deref() == Some(hash_pin(self.lock_input.trim()).as_str()) {
                 self.locked = false;
                 self.lock_error.clear();
-                self.last_input = Instant::now();
+                self.last_input = Moment::now();
             } else {
                 self.lock_error = "Wrong PIN".into();
             }
@@ -320,7 +313,7 @@ impl App {
             }
             if self.mini_msgs.as_ref().is_none_or(|(c, t, _)| *c != chat || t.elapsed() > Duration::from_millis(700)) {
                 let msgs = db::load_messages(&self.db, &chat, None, 40).unwrap_or_default();
-                self.mini_msgs = Some((chat.clone(), Instant::now(), msgs));
+                self.mini_msgs = Some((chat.clone(), Moment::now(), msgs));
             }
             egui::CentralPanel::default().frame(egui::Frame::new().fill(BG()).inner_margin(Margin::same(0))).show(ctx, |ui| {
                 egui::Panel::top("mini_hdr").frame(egui::Frame::new().fill(HEADER()).inner_margin(Margin::symmetric(10, 6))).show(ui, |ui| {
@@ -430,7 +423,6 @@ impl App {
             paint_icon(p, egui::pos2(pill.right() - 14.0, pill.center().y), icons::CARET_DOWN, 12.0, MUTED(), false);
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             egui::Popup::menu(&resp).show(|ui| {
-                ui.set_min_width(200.0);
                 for (v, l) in values {
                     if menu_item(ui, if cur == *v { icons::CHECK_CIRCLE } else { icons::CIRCLE }, l, false) {
                         let _ = self.cmd.send(Cmd::SetPrivacy { category: cat.into(), value: (*v).into() });
@@ -457,11 +449,15 @@ impl App {
     }
 
     pub(super) fn settings_devices(&mut self, ui: &mut egui::Ui) {
-        if self.devices.is_none() {
-            let (mics, speakers) = crate::audio::list_devices();
-            self.devices = Some((mics, speakers, crate::video::list_cameras()));
-        }
-        let (mics, speakers, cams) = self.devices.clone().unwrap_or_default();
+        // (asking Windows for them takes up to half a second)
+        let (mics, speakers, cams) = self
+            .devices
+            .get(ui.ctx(), || {
+                let (mics, speakers) = crate::audio::list_devices();
+                (mics, speakers, crate::video::list_cameras())
+            })
+            .cloned()
+            .unwrap_or_default();
         let pick = |ui: &mut egui::Ui, label: &str, key: &str, list: &[String], cur: String| -> Option<String> {
             let mut out = None;
             ui.horizontal(|ui| {
@@ -500,8 +496,18 @@ impl App {
             crate::video::CAMERA.store(idx as u32, Ordering::Relaxed);
             let _ = db::kv_set(&self.db, "dev_cam", &idx.to_string());
         }
+        let mut echo = crate::audio::ECHO_CANCELLATION.load(Ordering::Relaxed);
+        if switch(ui, &mut echo, "Cancel echo from your speakers in calls") {
+            crate::audio::ECHO_CANCELLATION.store(echo, Ordering::Relaxed);
+            let _ = db::kv_set(&self.db, "echo_cancellation", if echo { "1" } else { "0" });
+        }
+        let mut ns = crate::audio::NOISE_SUPPRESSION.load(Ordering::Relaxed);
+        if switch(ui, &mut ns, "Remove background noise in calls") {
+            crate::audio::NOISE_SUPPRESSION.store(ns, Ordering::Relaxed);
+            let _ = db::kv_set(&self.db, "noise_suppression", if ns { "1" } else { "0" });
+        }
         if ui.small_button("Refresh device list").clicked() {
-            self.devices = None;
+            self.devices = Default::default();
         }
     }
 
@@ -617,7 +623,6 @@ impl App {
         let mut pick: Option<String> = None;
         let mut close = false;
         egui::Popup::context_menu(resp).show(|ui| {
-            ui.set_min_width(170.0);
             let sugg = spell().map(|sp| sp.suggest(&w)).unwrap_or_default();
             if sugg.is_empty() {
                 ui.label(RichText::new("No suggestions").color(MUTED()));

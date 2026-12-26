@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS msg_receipts(
 CREATE TABLE IF NOT EXISTS lid_map(lid TEXT PRIMARY KEY, pn TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS group_size(jid TEXT PRIMARY KEY, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS read_mark(chat TEXT PRIMARY KEY, rowid INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS read_upto(chat TEXT PRIMARY KEY, ts INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS folders(name TEXT PRIMARY KEY, pos INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS chat_folders(chat TEXT NOT NULL, folder TEXT NOT NULL, PRIMARY KEY(chat, folder));
 CREATE TABLE IF NOT EXISTS scheduled(id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL);
@@ -368,6 +369,111 @@ pub fn unreceipted(conn: &Connection, chat: &str, fallback: i64) -> Vec<(i64, St
     st.query_map(params![chat, arg], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map(|it| it.filter_map(|r| r.ok()).collect()).unwrap_or_default()
 }
 
+/// When the newest message you've read in `chat` was sent (0: unknown).
+pub fn read_upto_ts(conn: &Connection, chat: &str) -> i64 {
+    conn.query_row("SELECT ts FROM read_upto WHERE chat = ?1", params![chat], |r| r.get(0)).unwrap_or(0)
+}
+
+/// You've read `chat` up to `ts`, here or on another device. What's left unread is counted from
+/// the messages themselves, so the order in which receipts and messages arrive doesn't matter,
+/// and news from the past never marks something newer as read. It never adds unread ones: what
+/// was read here before this mark existed stays read.
+pub fn read_upto(conn: &Connection, chat: &str, ts: i64) -> Result<()> {
+    if ts < read_upto_ts(conn, chat) {
+        return Ok(());
+    }
+    conn.execute("INSERT OR REPLACE INTO read_upto(chat, ts) VALUES(?1, ?2)", params![chat, ts])?;
+    conn.execute(
+        "UPDATE chats SET unread = MIN(unread, (SELECT COUNT(*) FROM messages WHERE chat = ?1 AND from_me = 0 AND kind != 'system' AND ts > ?2)) WHERE jid = ?1",
+        params![chat, ts],
+    )?;
+    // those messages have their receipts already (sent by the device that read them)
+    conn.execute(
+        "INSERT INTO read_mark(chat, rowid) SELECT ?1, COALESCE(MAX(rowid), 0) FROM messages WHERE chat = ?1 AND ts <= ?2
+         ON CONFLICT(chat) DO UPDATE SET rowid = MAX(rowid, excluded.rowid)",
+        params![chat, ts],
+    )?;
+    Ok(())
+}
+
+/// When the newest message in `chat` was sent.
+pub fn newest_ts(conn: &Connection, chat: &str) -> i64 {
+    conn.query_row("SELECT COALESCE(MAX(ts), 0) FROM messages WHERE chat = ?1", params![chat], |r| r.get(0)).unwrap_or(0)
+}
+
+/// The ticks of one of our messages, from the receipts that came before the message itself
+/// (sent on the phone while this computer was off, for instance).
+pub fn settle_ticks(conn: &Connection, chat: &str, id: &str) {
+    let (any, read): (i64, i64) = conn
+        .query_row("SELECT COUNT(*), COUNT(COALESCE(read, played)) FROM msg_receipts WHERE chat = ?1 AND id = ?2", params![chat, id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap_or((0, 0));
+    if any == 0 {
+        return;
+    }
+    let need = if chat.ends_with("@g.us") { group_size(conn, chat).map_or(i64::MAX, |n| (n as i64 - 1).max(1)) } else { 1 };
+    let _ = crate::db::update_status(conn, chat, &[id.to_string()], if read >= need { crate::db::ST_READ } else { crate::db::ST_DELIVERED });
+}
+
+/// In a direct chat, whoever read a message has read the ones before it as well.
+pub fn read_before(conn: &Connection, chat: &str, ids: &[String]) {
+    for id in ids {
+        let _ = conn.execute(
+            "UPDATE messages SET status = 3 WHERE chat = ?1 AND from_me = 1 AND status IN (1, 2)
+               AND ts <= (SELECT ts FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 1)",
+            params![chat, id],
+        );
+    }
+}
+
+/// Once, after updating: builds before 0.10 took receipts from your own phone for someone
+/// else's. Put them where they belong, and give your messages the ticks that got lost.
+pub fn repair_reads(conn: &Connection, me: &[String]) -> Result<(usize, usize)> {
+    conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS own(jid TEXT PRIMARY KEY)")?;
+    for m in me {
+        conn.execute("INSERT OR IGNORE INTO own VALUES(?1)", params![m])?;
+    }
+    let seen: Vec<(String, i64)> = conn
+        .prepare(
+            "SELECT m.chat, MAX(m.ts) FROM msg_receipts r JOIN messages m ON m.id = r.id
+             WHERE r.who IN (SELECT jid FROM own) AND (r.read IS NOT NULL OR r.played IS NOT NULL) AND m.from_me = 0
+               AND (m.chat = r.chat OR r.chat IN (SELECT jid FROM own))
+             GROUP BY m.chat",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (chat, ts) in &seen {
+        read_upto(conn, chat, *ts)?;
+    }
+    // whatever you answered, you had read
+    let answered: Vec<(String, i64)> =
+        conn.prepare("SELECT chat, MAX(ts) FROM messages WHERE from_me = 1 GROUP BY chat")?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    for (chat, ts) in &answered {
+        read_upto(conn, chat, *ts)?;
+    }
+    conn.execute("DELETE FROM msg_receipts WHERE who IN (SELECT jid FROM own)", [])?;
+    fix_group_ticks(conn);
+    let mut ticks = conn.execute(
+        "UPDATE messages SET status = 3 WHERE from_me = 1 AND status IN (1, 2) AND chat NOT LIKE '%@g.us'
+           AND EXISTS (SELECT 1 FROM msg_receipts r WHERE r.chat = messages.chat AND r.id = messages.id AND (r.read IS NOT NULL OR r.played IS NOT NULL))",
+        [],
+    )?;
+    let last: Vec<(String, i64)> = conn
+        .prepare("SELECT chat, MAX(ts) FROM messages WHERE from_me = 1 AND status = 3 AND chat NOT LIKE '%@g.us' GROUP BY chat")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (chat, ts) in &last {
+        ticks += conn.execute("UPDATE messages SET status = 3 WHERE chat = ?1 AND from_me = 1 AND status IN (1, 2) AND ts <= ?2", params![chat, ts])?;
+    }
+    let mut early: Vec<(String, String)> = conn
+        .prepare("SELECT m.chat, m.id FROM messages m WHERE m.from_me = 1 AND m.status IN (1, 2) AND EXISTS (SELECT 1 FROM msg_receipts r WHERE r.chat = m.chat AND r.id = m.id)")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (chat, id) in early.drain(..) {
+        settle_ticks(conn, &chat, &id);
+    }
+    Ok((seen.len(), ticks))
+}
+
 /// Everything in the chat up to now counts as read (receipts sent, or read on another device).
 pub fn set_read_mark(conn: &Connection, chat: &str) {
     let _ = conn.execute("INSERT OR REPLACE INTO read_mark(chat, rowid) SELECT ?1, COALESCE(MAX(rowid), 0) FROM messages WHERE chat = ?1", params![chat]);
@@ -423,6 +529,54 @@ mod tests {
         ins("5", 0);
         let ids: Vec<String> = unreceipted(&c, "a@s", 50).into_iter().map(|r| r.1).collect();
         assert_eq!(ids, vec!["5".to_string(), "3".to_string()]);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn reading_on_the_phone_reads_here_in_any_order() {
+        let p = std::env::temp_dir().join(format!("lw-test-reads-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let c = crate::db::open(&p).unwrap();
+        crate::db::ensure_chat(&c, "a@s", "a@s", false).unwrap();
+        let ins = |id: &str, me: i64, ts: i64| {
+            c.execute("INSERT INTO messages(chat, id, sender, from_me, ts, kind, text, status) VALUES('a@s', ?1, 'a@s', ?2, ?3, 'text', 'x', 1)", params![id, me, ts]).unwrap();
+        };
+        let unread = || c.query_row("SELECT unread FROM chats WHERE jid = 'a@s'", [], |r| r.get::<_, i64>(0)).unwrap();
+        ins("1", 0, 10);
+        ins("2", 0, 20);
+        ins("3", 0, 30);
+        crate::db::set_unread(&c, "a@s", 3).unwrap();
+        read_upto(&c, "a@s", 20).unwrap();
+        assert_eq!(unread(), 1); // only the one that came after
+        read_upto(&c, "a@s", 10).unwrap(); // old news, delivered late
+        assert_eq!(unread(), 1);
+        ins("mine", 1, 40); // your own message never counts
+        read_upto(&c, "a@s", 30).unwrap();
+        assert_eq!(unread(), 0);
+        assert!(unreceipted(&c, "a@s", 9).is_empty());
+        // read here long ago, no mark from then: an old receipt must not make it unread again
+        ins("0", 0, 35);
+        read_upto(&c, "a@s", 30).unwrap();
+        assert_eq!(unread(), 0);
+
+        // a receipt that beat its message; reading a message reads the ones before it
+        let ticks = |id: &str| c.query_row("SELECT status FROM messages WHERE id = ?1", [id], |r| r.get::<_, i64>(0)).unwrap();
+        save_receipt(&c, "a@s", &["late".into()], "a@s", 1, 50);
+        ins("late", 1, 50);
+        settle_ticks(&c, "a@s", "late");
+        assert_eq!(ticks("late"), 3);
+        assert_eq!(ticks("mine"), 1);
+        read_before(&c, "a@s", &["late".into()]);
+        assert_eq!(ticks("mine"), 3);
+
+        // the one-time repair: your own phone's receipts were kept as a chat with yourself
+        ins("4", 0, 60);
+        ins("5", 0, 70);
+        crate::db::set_unread(&c, "a@s", 2).unwrap();
+        save_receipt(&c, "me@s", &["4".into()], "me@s", 1, 61);
+        repair_reads(&c, &["me@s".into()]).unwrap();
+        assert_eq!(unread(), 1);
+        assert_eq!(c.query_row("SELECT COUNT(*) FROM msg_receipts WHERE who = 'me@s'", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
         let _ = std::fs::remove_file(&p);
     }
 }

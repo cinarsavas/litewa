@@ -9,12 +9,6 @@ impl App {
         let unseen_status = self.statuses.iter().any(|s| !s.viewed);
         let has_channels = self.chats.iter().any(|c| c.named_channel());
         let unread_channels = self.chats.iter().any(|c| c.named_channel() && c.unread > 0);
-        // the selected-tab pill glides to the new tab
-        if self.tab != self.rail_last_tab {
-            self.rail_last_tab = self.tab;
-            self.rail_from = self.rail_pill;
-            self.rail_moved = Instant::now();
-        }
         ui.add_space(14.0);
         ui.vertical_centered(|ui| {
             let mut items: Vec<(Tab, &str, &str, Option<String>, bool)> = vec![
@@ -48,7 +42,7 @@ impl App {
             }
             if resp.on_hover_text("Profile & settings").clicked() {
                 self.tab = Tab::Settings;
-                self.tab_changed = Instant::now();
+                self.tab_changed = Moment::now();
             }
             ui.add_space(6.0);
             self.rail_button(ui, Tab::Settings, icons::GEAR_SIX, "Settings", None, false);
@@ -71,7 +65,7 @@ impl App {
         let is_sel = self.tab == tab;
         let sel = self.anim_bool(&ctx, ("rail_sel", tip), is_sel, 0.22);
         let hov = self.anim_bool(&ctx, ("rail_hov", tip), resp.hovered(), 0.12);
-        let press = self.anim_bool(&ctx, ("rail_press", tip), resp.is_pointer_button_down_on(), 0.08);
+        let press = flow::press(&ctx, egui::Id::unique(("rail", tip)), resp.is_pointer_button_down_on());
         let p = ui.painter();
         let pill = egui::Rect::from_center_size(c, Vec2::new(46.0, 40.0) * (1.0 - 0.06 * press));
         if hov > 0.0 && !is_sel {
@@ -79,20 +73,13 @@ impl App {
         }
         let _ = sel;
         if is_sel {
-            let k = fx::ease(self.rail_moved.elapsed().as_secs_f32() / self.anim_secs(0.22).max(0.001));
-            let drawn = match self.rail_from {
-                Some(f) if k < 1.0 => {
-                    ctx.request_repaint();
-                    egui::Rect::from_min_max(f.min.lerp(pill.min, k), f.max.lerp(pill.max, k))
-                }
-                _ => pill,
-            };
-            self.rail_pill = Some(pill);
-            super::style::selected_rail(ui.painter(), drawn, 1.0);
+            // one drop that travels to the new tab
+            let (drawn, moving) = flow::travel(&ctx, egui::Id::unique("rail_pill"), egui::Pos2::ZERO, pill, Tuning::new(0.38, 0.76));
+            super::style::selected_rail(ui.painter(), drawn.expand2(Vec2::new(3.0, 2.0) * moving), 1.0, moving);
         }
         let p = ui.painter();
         let col = MUTED().lerp_to_gamma(TEXT(), hov.max(sel));
-        paint_icon(p, c, icon, 24.0 * (1.0 - 0.06 * press), col, is_sel);
+        paint_icon(p, c, icon, 24.0 * (1.0 - 0.14 * press), col, is_sel);
         if let Some(b) = badge {
             badge_at(p, c + Vec2::new(14.0, -12.0), &b);
         } else if dot {
@@ -101,7 +88,7 @@ impl App {
         }
         if resp.on_hover_text(tip).clicked() {
             if self.tab != tab {
-                self.tab_changed = Instant::now();
+                self.tab_changed = Moment::now();
             }
             self.tab = tab;
             if tab == Tab::Calls && self.missed_calls > 0 {
@@ -128,7 +115,7 @@ impl App {
         }
         let calls = self.calls_list.clone();
         let mut call_back = None;
-        egui::ScrollArea::vertical().id_salt("panels_131").auto_shrink([false, false]).show_rows(ui, 64.0, calls.len(), |ui, range| {
+        scroller::elastic(ui, "panels_131", egui::ScrollArea::vertical().id_salt("panels_131").auto_shrink([false, false]), |area, ui| area.show_rows(ui, 64.0, calls.len(), |ui, range| {
             for c in &calls[range] {
                 let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 64.0), Sense::click());
                 if resp.hovered() {
@@ -159,7 +146,7 @@ impl App {
                     self.tab = Tab::Chats;
                 }
             }
-        });
+        }));
         if let Some((chat, video)) = call_back
             && matches!(self.call, CallUi::Idle)
         {
@@ -222,7 +209,7 @@ impl App {
             return;
         }
         let (recent, viewed): (Vec<_>, Vec<_>) = senders.into_iter().partition(|s| !s.3);
-        egui::ScrollArea::vertical().id_salt("panels_225").auto_shrink([false, false]).show(ui, |ui| {
+        scroller::elastic(ui, "panels_225", egui::ScrollArea::vertical().id_salt("panels_225").auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
             for (title, list) in [("Recent updates", recent), ("Viewed", viewed)] {
                 if list.is_empty() {
                     continue;
@@ -259,11 +246,11 @@ impl App {
                     if resp.clicked() {
                         // start at the first unviewed item
                         let first = self.statuses.iter().filter(|s| s.sender == jid).position(|s| !s.viewed).unwrap_or(0);
-                        self.status_view = Some((jid.clone(), first, Instant::now()));
+                        self.status_view = Some((jid.clone(), first, Moment::now()));
                     }
                 }
             }
-        });
+        }));
     }
 
     pub(super) fn status_viewer(&mut self, ui: &mut egui::Ui) {
@@ -327,7 +314,7 @@ impl App {
                     egui::Spinner::new().size(42.0).color(Color32::WHITE).paint_at(ui, egui::Rect::from_center_size(body.center(), Vec2::splat(42.0)));
                     progress = 0.0;
                     done = false;
-                    self.status_view = Some((sender.clone(), idx, Instant::now()));
+                    self.status_view = Some((sender.clone(), idx, Moment::now()));
                 }
             }
         } else {
@@ -371,7 +358,7 @@ impl App {
                         }
                         None => {
                             // keep the clock still until the photo is here
-                            self.status_view = Some((sender.clone(), idx, Instant::now()));
+                            self.status_view = Some((sender.clone(), idx, Moment::now()));
                             progress = 0.0;
                             done = false;
                             egui::Spinner::new().size(42.0).color(Color32::WHITE).paint_at(ui, egui::Rect::from_center_size(body.center(), Vec2::splat(42.0)));
@@ -444,11 +431,11 @@ impl App {
         }
         if prev {
             self.video = None;
-            self.status_view = Some((sender, idx.saturating_sub(1), Instant::now()));
+            self.status_view = Some((sender, idx.saturating_sub(1), Moment::now()));
         } else if next {
             self.video = None;
             if idx + 1 < items.len() {
-                self.status_view = Some((sender, idx + 1, Instant::now()));
+                self.status_view = Some((sender, idx + 1, Moment::now()));
             } else {
                 // on to the next person with unseen updates, like the phone
                 let mut order: Vec<String> = vec![];
@@ -459,11 +446,11 @@ impl App {
                 }
                 self.status_view = order.first().map(|j| {
                     let first = self.statuses.iter().filter(|s| s.sender == *j).position(|s| !s.viewed).unwrap_or(0);
-                    (j.clone(), first, Instant::now())
+                    (j.clone(), first, Moment::now())
                 });
             }
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        ctx.request_repaint();
     }
 
     // ───────────── channels & communities ─────────────
@@ -477,13 +464,13 @@ impl App {
             return;
         }
         let mut open = None;
-        egui::ScrollArea::vertical().id_salt("panels_480").auto_shrink([false, false]).show(ui, |ui| {
+        scroller::elastic(ui, "panels_480", egui::ScrollArea::vertical().id_salt("panels_480").auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
             for i in idx {
                 if self.chat_row(ui, i) {
                     open = Some(self.chats[i].jid.clone());
                 }
             }
-        });
+        }));
         if let Some(j) = open {
             self.open_chat(&j, None);
         }
@@ -498,7 +485,7 @@ impl App {
             return;
         }
         let mut open = None;
-        egui::ScrollArea::vertical().id_salt("panels_501").auto_shrink([false, false]).show(ui, |ui| {
+        scroller::elastic(ui, "panels_501", egui::ScrollArea::vertical().id_salt("panels_501").auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
             for com in communities {
                 ui.add_space(6.0);
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
@@ -513,7 +500,7 @@ impl App {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
                 ui.painter().rect_filled(r, 0.0, BG());
             }
-        });
+        }));
         if let Some(j) = open {
             self.open_chat(&j, None);
             self.tab = Tab::Chats;
@@ -526,7 +513,7 @@ impl App {
         self.panel_header(ui, "Settings");
         settings_jump_bar(ui);
         let (jid, _name) = self.me.clone().unwrap_or_default();
-        egui::ScrollArea::vertical().id_salt("panels_529").auto_shrink([false, false]).show(ui, |ui| {
+        scroller::elastic(ui, "panels_529", egui::ScrollArea::vertical().id_salt("panels_529").auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
             egui::Frame::new().inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                 // profile card
                 settings_card(ui, |ui| {
@@ -608,7 +595,7 @@ impl App {
                                 presets[i as usize - 1]
                             };
                             let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-                            let k = ui.ctx().animate_bool_with_time(resp.id, cur == i, 0.2);
+                            let k = flow::on(ui.ctx(), resp.id, cur == i, 0.2);
                             ui.painter().circle_filled(r.center(), 9.0 + 2.0 * k, col);
                             if k > 0.0 {
                                 ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(2.0 * k, TEXT()));
@@ -620,7 +607,7 @@ impl App {
                         // your own colour: a rainbow ring (or your colour) that opens a picker
                         let (r, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
                         let on = cur == ACCENT_CUSTOM;
-                        let k = ui.ctx().animate_bool_with_time(resp.id, on, 0.2);
+                        let k = flow::on(ui.ctx(), resp.id, on, 0.2);
                         let v = ACCENT_RGB.load(Ordering::Relaxed);
                         let mine = Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8);
                         let p = ui.painter();
@@ -725,7 +712,7 @@ impl App {
                             if chip(ui, name, self.send_anim as usize == i).on_hover_text(fx::SEND_ANIMS[i].1).clicked() {
                                 self.send_anim = i as u8;
                                 let _ = db::kv_set(&self.db, "send_anim", &i.to_string());
-                                self.preview_fly = Some(Instant::now());
+                                self.preview_fly = Some(Moment::now());
                             }
                         }
                     });
@@ -819,6 +806,10 @@ section_title(ui, icons::GAUGE, "Performance");
                 settings_card(ui, |ui| self.settings_security(ui));
                 section_title(ui, icons::MICROPHONE, "Devices");
                 settings_card(ui, |ui| self.settings_devices(ui));
+                section_title(ui, icons::MICROPHONE, "Voice messages to text");
+                settings_card(ui, |ui| self.settings_transcribe(ui));
+                section_title(ui, icons::SPARKLE, "Claude");
+                settings_card(ui, |ui| self.settings_claude(ui));
                 section_title(ui, icons::USERS_THREE, "Accounts");
                 settings_card(ui, |ui| self.settings_accounts(ui));
                 section_title(ui, icons::STACK, "Storage");
@@ -826,12 +817,14 @@ section_title(ui, icons::GAUGE, "Performance");
                     let dir = dirs::data_dir().unwrap_or_default().join("LiteWA");
                     let media = dir.join("media");
                     // (cached: reading the folder every frame made the UI stutter)
-                    let size = *self.storage_cache.get_or_insert_with(|| {
-                        std::fs::read_dir(&media)
+                    let folder = media.clone();
+                    let size = self.storage_cache.get(ui.ctx(), move || -> u64 {
+                        std::fs::read_dir(&folder)
                             .map(|rd| rd.filter_map(|e| e.ok()).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum())
                             .unwrap_or(0)
                     });
-                    ui.label(RichText::new(format!("Downloaded media: {:.1} MB", size as f64 / 1_048_576.0)).color(MUTED()));
+                    let size = size.map_or("…".to_string(), |s| format!("{:.1} MB", *s as f64 / 1_048_576.0));
+                    ui.label(RichText::new(format!("Downloaded media: {size}")).color(MUTED()));
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Open data folder").clicked() {
                             let _ = open::that_detached(&dir);
@@ -851,7 +844,7 @@ section_title(ui, icons::GAUGE, "Performance");
                             self.sticker_requested.clear();
                             self.msgs_dirty = true;
                             self.stickers_dirty = true;
-                            self.storage_cache = None;
+                            self.storage_cache = Default::default();
                         }
                     });
                 });
@@ -894,7 +887,7 @@ section_title(ui, icons::GAUGE, "Performance");
                 ui.vertical_centered(|ui| ui.label(RichText::new(format!("LiteWA {}", env!("CARGO_PKG_VERSION"))).small().color(MUTED())));
                 ui.add_space(12.0);
             });
-        });
+        }));
     }
 
     // ───────────── info panel ─────────────
@@ -923,7 +916,7 @@ impl App {
         }
         let list = self.starred.clone();
         let mut open = None;
-        egui::ScrollArea::vertical().id_salt("panels_844").auto_shrink([false, false]).show(ui, |ui| {
+        scroller::elastic(ui, "panels_844", egui::ScrollArea::vertical().id_salt("panels_844").auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
             for m in &list {
                 let name = self.chats.iter().find(|c| c.jid == m.chat).map(|c| c.name.clone()).unwrap_or_default();
                 let resp = egui::Frame::new()
@@ -946,10 +939,10 @@ impl App {
                     open = Some((m.chat.clone(), m.id.clone(), m.ts));
                 }
             }
-        });
+        }));
         if let Some((chat, id, ts)) = open {
             self.open_chat(&chat, Some((id.clone(), ts)));
-            self.flash = Some((id, Instant::now()));
+            self.flash = Some((id, Moment::now()));
         }
     }
 }
@@ -1013,7 +1006,7 @@ fn settings_jump_bar(ui: &mut egui::Ui) {
                 let font = FontId::new(12.5, egui::FontFamily::Name("bold".into()));
                 let g = ui.painter().layout_no_wrap(chip_label.to_string(), font, MUTED());
                 let (r, resp) = ui.allocate_exact_size(g.size() + Vec2::new(16.0, 10.0), Sense::click());
-                let hov = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+                let hov = flow::on(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
                 ui.painter().rect_filled(r, look_pill(12.0), CARD().lerp_to_gamma(SELECTED(), hov));
                 ui.painter().galley(r.center() - g.size() / 2.0, g, MUTED().lerp_to_gamma(TEXT(), hov));
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1059,7 +1052,7 @@ impl App {
         p.text(input.left_center() + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, "Message", FontId::proportional(14.0), MUTED());
         let style = self.send_anim;
         let secs = fx::fly_secs(style);
-        let start = *self.preview_fly.get_or_insert_with(Instant::now);
+        let start = *self.preview_fly.get_or_insert_with(Moment::now);
         let el = start.elapsed().as_secs_f32();
         p.circle_filled(btn, 20.0, ACCENT());
         // with "Paper plane" the button's own plane is the one that flies; it grows back after
@@ -1069,7 +1062,7 @@ impl App {
         }
         // loop: fly, hold, restart
         if el > secs + 1.2 {
-            self.preview_fly = Some(Instant::now());
+            self.preview_fly = Some(Moment::now());
         }
         let t = (el / secs).min(1.0);
         let fill = BUBBLE_OUT();

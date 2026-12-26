@@ -9,6 +9,7 @@
 //! re-composes when something actually changed.
 
 use super::*;
+use std::time::Instant;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::{Rgba, RgbaImage};
 use std::sync::mpsc::Receiver;
@@ -1294,7 +1295,7 @@ impl App {
 
 fn tool_btn(ui: &mut egui::Ui, glyph: &str, tip: &str, active: bool) -> egui::Response {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
-    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+    let hov = flow::on(ui.ctx(), resp.id, resp.hovered(), 0.1);
     let p = ui.painter();
     if active {
         p.rect_filled(r, 12.0, ACCENT().gamma_multiply(0.2));

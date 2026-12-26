@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow};
 use opus_pure::{Application, MAX_PACKET_BYTES, OggOpusReader, OggOpusWriter, OpusDecoder, OpusEncoder, OpusHead, Trim};
 use parking_lot::Mutex;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const RATE: i32 = 16_000;
@@ -15,7 +15,8 @@ const OPUS_FRAME: usize = 320; // 20 ms @ 16 kHz
 pub struct Recorder {
     _mic: audio::AudioIo,
     samples: Arc<Mutex<Vec<i16>>>,
-    pub level: Arc<AtomicU32>, // 0..=1000
+    /// how loud each 60 ms of it was so far (0..1), for the live wave
+    pub levels: Arc<Mutex<Vec<f32>>>,
     started: Instant,
     stop: Arc<AtomicBool>,
 }
@@ -31,19 +32,18 @@ impl Recorder {
     pub fn start(repaint: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         let (mic, rx) = audio::start_mic()?;
         let samples = Arc::new(Mutex::new(Vec::<i16>::with_capacity(RATE as usize * 60)));
-        let level = Arc::new(AtomicU32::new(0));
+        let levels = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let (s2, l2, st2) = (samples.clone(), level.clone(), stop.clone());
+        let (s2, l2, st2) = (samples.clone(), levels.clone(), stop.clone());
         std::thread::spawn(move || {
             while !st2.load(Ordering::Relaxed) {
                 let Ok(f) = rx.recv_blocking() else { break };
-                let rms = (f.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / f.len() as f64).sqrt();
-                l2.store(((rms / 8000.0).min(1.0) * 1000.0) as u32, Ordering::Relaxed);
+                l2.lock().push(height(rms(&f), 6000.0));
                 s2.lock().extend_from_slice(&f);
                 repaint();
             }
         });
-        Ok(Self { _mic: mic, samples, level, started: Instant::now(), stop })
+        Ok(Self { _mic: mic, samples, levels, started: Instant::now(), stop })
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -82,17 +82,41 @@ fn encode(pcm: &[i16]) -> Result<VoiceNote> {
     Ok(VoiceNote { ogg: out, seconds: (pcm.len() as u32).div_ceil(RATE as u32), waveform: waveform(pcm) })
 }
 
-/// WhatsApp's 64-bar waveform (values 0..=100).
+fn rms(pcm: &[i16]) -> f32 {
+    (pcm.iter().map(|&x| (x as f64).powi(2)).sum::<f64>() / pcm.len().max(1) as f64).sqrt() as f32
+}
+
+/// How tall a sound of loudness `rms` is drawn next to the loudest one, the way ears judge it:
+/// a tenth of the strength still sounds (and looks) about half as loud, pauses are flat.
+fn height(rms: f32, loudest: f32) -> f32 {
+    let db = 20.0 * (rms.max(1.0) / loudest.max(1.0)).log10();
+    (1.0 + db / 32.0).clamp(0.0, 1.0)
+}
+
+/// The sound as `bars` heights (0..1), each the real loudness of its part of the message.
+pub fn wave(pcm: &[i16], bars: usize) -> Vec<f32> {
+    let part = |i: usize| i * pcm.len() / bars;
+    let loud: Vec<f32> = (0..bars).map(|i| rms(&pcm[part(i)..part(i + 1)])).collect();
+    // at least this loud, so the hiss of an empty recording isn't blown up
+    let loudest = loud.iter().copied().fold(300.0, f32::max);
+    loud.iter().map(|r| height(*r, loudest)).collect()
+}
+
+/// The same for the wave the sender's phone put into the message (values 0..=100), for messages
+/// that aren't downloaded yet.
+pub fn wave_from_sender(w: &[u8], bars: usize) -> Vec<f32> {
+    let most = w.iter().copied().max().unwrap_or(0).max(1) as f32;
+    (0..bars)
+        .map(|i| {
+            let (a, b) = (i * w.len() / bars, ((i + 1) * w.len()).div_ceil(bars));
+            w.get(a..b).and_then(|p| p.iter().max()).map_or(0.0, |m| *m as f32 / most)
+        })
+        .collect()
+}
+
+/// WhatsApp's 64-bar waveform (values 0..=100), sent along with our own messages.
 fn waveform(pcm: &[i16]) -> Vec<u8> {
-    let bars = 64;
-    let chunk = (pcm.len() / bars).max(1);
-    let peaks: Vec<f32> = pcm
-        .chunks(chunk)
-        .take(bars)
-        .map(|c| c.iter().map(|&s| (s as f32).abs()).sum::<f32>() / c.len() as f32)
-        .collect();
-    let max = peaks.iter().cloned().fold(1.0, f32::max);
-    peaks.iter().map(|p| ((p / max) * 100.0) as u8).collect()
+    wave(pcm, 64).iter().map(|h| (h * 100.0) as u8).collect()
 }
 
 /// Decode an Ogg/Opus file to 16 kHz mono.
@@ -112,6 +136,18 @@ pub fn decode_ogg(bytes: &[u8]) -> Result<Vec<i16>> {
         }
     }
     Ok(out)
+}
+
+/// Lets the call engine play phones that send plain Opus instead of WhatsApp's own codec.
+pub fn register_call_decoder() {
+    let _ = whatsapp_rust::voip::OPUS_DECODER.set(|| {
+        let mut dec = OpusDecoder::new(RATE, 1).ok();
+        let mut buf = vec![0f32; 5760];
+        Box::new(move |packet| {
+            let n = dec.as_mut().and_then(|d| d.decode(packet, 5760, &mut buf).ok()).unwrap_or(0);
+            buf[..n].iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
+        })
+    });
 }
 
 /// In-app player for one voice note.
@@ -232,6 +268,23 @@ impl Drop for Player {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_wave_is_the_sound() {
+        // loud, silent, half as loud: also after having been a real voice message file
+        let tone = |i: usize, a: f32| ((i as f32 * 300.0 * 2.0 * std::f32::consts::PI / 16_000.0).sin() * a) as i16;
+        let pcm: Vec<i16> = (0..48_000).map(|i| tone(i, [16_000.0, 0.0, 5_000.0][i / 16_000])).collect();
+        for sound in [pcm.clone(), super::decode_ogg(&super::encode(&pcm).unwrap().ogg).unwrap()] {
+            let w = super::wave(&sound, 48);
+            assert!(w[2..14].iter().all(|h| *h > 0.93), "loud part: {:?}", &w[2..14]);
+            assert!(w[18..30].iter().all(|h| *h < 0.1), "pause: {:?}", &w[18..30]);
+            assert!(w[34..46].iter().all(|h| (0.6..0.85).contains(h)), "quieter part: {:?}", &w[34..46]);
+        }
+        let sent = super::wave_from_sender(&super::encode(&pcm).unwrap().waveform, 48);
+        assert!(sent[5] > 0.9 && sent[24] < 0.1 && (0.6..0.85).contains(&sent[40]));
+        assert_eq!(super::wave_from_sender(&[], 48), vec![0.0; 48]);
+        assert_eq!(super::wave(&[], 48).len(), 48);
+    }
+
     #[test]
     fn ogg_roundtrip() {
         // 1 s of a 440 Hz tone

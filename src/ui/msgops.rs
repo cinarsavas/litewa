@@ -19,7 +19,11 @@ pub(crate) struct Viewer {
     pub idx: usize,
     pub zoom: f32,
     pub pan: Vec2,
-    pub opened: f64,
+    /// where the picture grew out of (its place in the chat), and how far it is
+    pub from: Option<egui::Rect>,
+    pub grow: Spring,
+    pub at: f64,
+    pub closing: bool,
     /// quarter turns
     pub rot: u8,
 }
@@ -27,7 +31,7 @@ pub(crate) struct Viewer {
 pub(crate) struct MsgMenu {
     pub id: String,
     pub at: egui::Pos2,
-    pub opened: Instant,
+    pub opened: Moment,
 }
 
 pub(crate) struct ChatSearch {
@@ -187,35 +191,37 @@ impl App {
             return;
         };
         let (at, opened) = (menu.at, menu.opened);
-        let t = fx::ease_back((opened.elapsed().as_secs_f32() / 0.18).min(1.0));
-        if t < 1.0 {
-            ctx.request_repaint();
-        }
         let screen = ctx.content_rect();
-        let (w, h) = (300.0, 380.0);
-        let pos = egui::pos2(at.x.min(screen.right() - w - 8.0).max(screen.left() + 8.0), (at.y - 54.0).min(screen.bottom() - h).max(screen.top() + 8.0));
+        // its real size (measured last frame), so it only moves as far as it must to fit
+        let size_id = egui::Id::unique("msg_menu_size");
+        let Vec2 { x: w, y: h } = ctx.data(|d| d.get_temp::<Vec2>(size_id)).unwrap_or(Vec2::new(300.0, 380.0));
+        let pos = egui::pos2(at.x.min(screen.right() - w - 8.0).max(screen.left() + 8.0), (at.y - 54.0).min(screen.bottom() - h - 8.0).max(screen.top() + 8.0));
         let mut close = false;
+        let mut panes: Vec<egui::Rect> = vec![];
         let area = egui::Area::new(egui::Id::unique("msg_menu"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                ui.set_opacity(t.min(1.0));
                 ui.spacing_mut().item_spacing.y = 6.0;
                 // reactions pill
                 let rx_frame = egui::Frame::new()
-                    .fill(HEADER())
+                    .fill(style::popup_fill())
                     .stroke(Stroke::new(1.0, LINE()))
                     .corner_radius(24)
                     .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(90) })
                     .inner_margin(Margin::symmetric(8, 5));
                 if m.kind != "deleted" {
-                    rx_frame.show(ui, |ui| {
+                    let pill = rx_frame.show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for (i, e) in QUICK_REACTIONS.iter().enumerate() {
                                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
                                 // staggered pop-in
-                                let k = fx::ease_back(((opened.elapsed().as_secs_f32() - i as f32 * 0.025) / 0.22).clamp(0.0, 1.0));
+                                let since = opened.secs() - 0.05 - i as f32 * 0.028;
+                                let k = motion::curve(since, Tuning::new(0.34, 0.52));
+                                if since < 1.2 {
+                                    ctx.request_repaint();
+                                }
                                 let hov = self.anim_bool(ctx, ("mmq", e), resp.hovered(), 0.1);
                                 let s = (26.0 + hov * 8.0) * k;
                                 if hov > 0.0 {
@@ -239,26 +245,18 @@ impl App {
                             }
                         });
                     });
+                    panes.push(pill.response.rect);
                 }
                 // actions card
-                egui::Frame::new()
-                    .fill(HEADER())
+                let card = egui::Frame::new()
+                    .fill(style::popup_fill())
                     .stroke(Stroke::new(1.0, LINE()))
                     .corner_radius(14)
                     .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 22, spread: 0, color: Color32::from_black_alpha(100) })
                     .inner_margin(Margin::symmetric(6, 6))
                     .show(ui, |ui| {
-                        ui.set_width(210.0);
-                        let item = |ui: &mut egui::Ui, glyph: &str, label: &str, danger: bool| -> bool {
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
-                            if resp.hovered() {
-                                ui.painter().rect_filled(r, 8.0, if danger { DANGER().gamma_multiply(0.15) } else { SELECTED() });
-                            }
-                            let col = if danger { DANGER() } else { TEXT() };
-                            paint_icon(ui.painter(), r.left_center() + Vec2::new(18.0, 0.0), glyph, 17.0, if danger { DANGER() } else { MUTED() }, false);
-                            ui.painter().text(r.left_center() + Vec2::new(38.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.5), col);
-                            resp.clicked()
-                        };
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let item = |ui: &mut egui::Ui, glyph: &str, label: &str, danger: bool| menu_item(ui, glyph, label, danger);
                         let deleted = m.kind == "deleted";
                         if !deleted {
                             if item(ui, icons::ARROW_BEND_UP_LEFT, "Reply", false) {
@@ -275,6 +273,13 @@ impl App {
                             if !m.text.is_empty() && item(ui, icons::COPY, if m.kind == "text" { "Copy" } else { "Copy caption" }, false) {
                                 actions.push(Action::Copy(m.text.clone()));
                                 close = true;
+                            }
+                            if self.ai.on && m.kind == "text" && !m.text.is_empty() {
+                                let have = self.has_translation(&m.id);
+                                if item(ui, icons::TRANSLATE, if have { "Hide translation" } else { "Translate" }, false) {
+                                    actions.push(if have { Action::HideTranslation(m.id.clone()) } else { Action::Translate(m.id.clone()) });
+                                    close = true;
+                                }
                             }
                             if item(ui, icons::SHARE_FAT, "Forward", false) {
                                 actions.push(Action::Forward(m.id.clone()));
@@ -317,22 +322,18 @@ impl App {
                                     close = true;
                                 }
                             }
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
-                            ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, LINE()));
+                            menu_sep(ui);
                         }
                         if item(ui, icons::TRASH, "Delete", true) {
                             actions.push(Action::Delete(m.id.clone(), m.from_me && now() - m.ts < 2 * 24 * 3600 && !deleted));
                             close = true;
                         }
                     });
+                panes.push(card.response.rect);
             });
-        // scale the popup in from where you clicked
-        if t < 1.0 {
-            let s = 0.85 + 0.15 * t;
-            ctx.set_transform_layer(area.response.layer_id, egui::emath::TSTransform::new(at.to_vec2() * (1.0 - s), s));
-        }
-        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)))
-            && opened.elapsed().as_secs_f32() > 0.05;
+        ctx.data_mut(|d| d.insert_temp(size_id, area.response.rect.size()));
+        let outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !panes.iter().any(|r| r.contains(p))))
+            && opened.secs() > 0.05;
         if close || outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.msg_menu = None;
         }
@@ -379,6 +380,8 @@ impl App {
                     ctx.copy_text(t);
                     self.toast("Copied".into());
                 }
+                Action::Translate(id) => self.translate_message(&id),
+                Action::HideTranslation(id) => self.drop_translation(&id),
                 Action::Info(id) => self.msg_info = Some((chat.to_string(), id)),
                 Action::Remind(id) => {
                     let text = self.msgs.iter().find(|m| m.id == id).map(|m| if m.text.is_empty() { format!("[{}]", m.kind) } else { m.text.clone() }).unwrap_or_default();
@@ -418,7 +421,7 @@ impl App {
                 }
                 Action::Delete(id, can_everyone) => {
                     self.confirm_delete = Some((id, can_everyone));
-                    self.delete_opened = Some(Instant::now());
+                    self.delete_opened = Some(Moment::now());
                 }
                 Action::Forward(id) => self.forward = Some(ForwardState { chat: chat.to_string(), id, picked: vec![], search: String::new() }),
                 Action::Star(id, on) => {
@@ -430,7 +433,7 @@ impl App {
                 Action::ViewImage(id) => {
                     let items = db::chat_images(&self.db, chat).unwrap_or_default();
                     let idx = items.iter().position(|(i, _)| *i == id).unwrap_or(0);
-                    self.viewer = Some(Viewer { chat: chat.to_string(), items, idx, zoom: 1.0, pan: Vec2::ZERO, opened: ctx.input(|i| i.time), rot: 0 });
+                    self.viewer = Some(Viewer { chat: chat.to_string(), items, idx, zoom: 1.0, pan: Vec2::ZERO, from: self.media_rects.get(&id).copied(), grow: Spring::new(0.0), at: 0.0, closing: false, rot: 0 });
                 }
             }
         }
@@ -448,8 +451,8 @@ impl App {
                 return;
             }
         }
-        self.scroll_to = Some(id.to_string());
-        self.flash = Some((id.to_string(), Instant::now()));
+        self.scroll_to = Some((id.to_string(), scroller::Place::Middle));
+        self.flash = Some((id.to_string(), Moment::now()));
     }
 
     // ───────────── composer extras ─────────────
@@ -464,10 +467,23 @@ impl App {
             let body = m.map(|m| if m.text.is_empty() { format!("[{}]", m.kind) } else { m.text }).unwrap_or_default();
             (format!("Replying to {who}"), body, id.clone())
         } else {
+            self.banner_since = None;
             return;
         };
-        let t = self.anim_bool(ui.ctx(), ("banner", &id), true, 0.18);
-        ui.set_opacity(t);
+        // slides up out of the message box
+        let since = match &self.banner_since {
+            Some((b, t)) if *b == id => t.secs(),
+            _ => {
+                self.banner_since = Some((id.clone(), Moment::now()));
+                0.0
+            }
+        };
+        let k = motion::curve(since, Tuning::new(0.36, 0.80));
+        if since < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        ui.set_opacity(motion::smoothstep(0.0, 0.8, k));
+        ui.add_space((1.0 - k) * 14.0);
         egui::Frame::new().fill(SIDEBAR()).corner_radius(8).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(4.0, 34.0), Sense::hover());
@@ -522,7 +538,7 @@ impl App {
             .fixed_pos(anchor.left_top() - Vec2::new(0.0, list.len() as f32 * 40.0 + 12.0))
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {
-                egui::Frame::new().fill(HEADER()).corner_radius(10).inner_margin(Margin::same(6)).stroke(Stroke::new(1.0, SELECTED())).show(ui, |ui| {
+                egui::Frame::new().fill(style::popup_fill()).corner_radius(10).inner_margin(Margin::same(6)).stroke(Stroke::new(1.0, SELECTED())).show(ui, |ui| {
                     ui.set_width(260.0);
                     for (i, m) in list.iter().enumerate() {
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(250.0, 38.0), Sense::click());
@@ -567,14 +583,14 @@ impl App {
             .show(ctx, |ui| {
                 ui.add(egui::TextEdit::singleline(&mut fwd.search).hint_text("\u{E30C} Search chats").desired_width(f32::INFINITY));
                 let q = db::fold(&fwd.search);
-                egui::ScrollArea::vertical().id_salt("msgops_521").max_height(360.0).show(ui, |ui| {
+                scroller::elastic(ui, "msgops_521", egui::ScrollArea::vertical().id_salt("msgops_521").max_height(360.0), |area, ui| area.show(ui, |ui| {
                     for c in chats.iter().filter(|c| q.is_empty() || db::fold(&c.name).contains(&q)) {
                         let mut on = fwd.picked.contains(&c.jid);
                         if ui.checkbox(&mut on, &c.name).changed() {
                             if on { fwd.picked.push(c.jid.clone()) } else { fwd.picked.retain(|j| j != &c.jid) }
                         }
                     }
-                });
+                }));
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("{} selected", fwd.picked.len())).color(MUTED()));
@@ -623,7 +639,7 @@ impl App {
                 if everyone {
                     let _ = self.cmd.send(Cmd::DeleteForEveryone { chat: chat.clone(), id });
                 } else {
-                    self.vanish = Some((chat.clone(), id, Instant::now()));
+                    self.vanish = Some((chat.clone(), id, Moment::now()));
                 }
                 self.confirm_delete = None;
             }
@@ -693,7 +709,7 @@ impl App {
                     }
                     if ui.button("Delete for me").clicked() {
                         // fades away first, then it's deleted
-                        self.vanish = Some((chat.clone(), id.clone(), Instant::now()));
+                        self.vanish = Some((chat.clone(), id.clone(), Moment::now()));
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -785,11 +801,31 @@ impl App {
 
     /// Full-screen photo viewer: wheel to zoom, drag to pan, ←/→ to browse, Esc to close.
     pub(super) fn viewer_ui(&mut self, ctx: &egui::Context) {
-        let secs = self.anim_secs(0.18).max(0.001);
         let Some(v) = self.viewer.as_mut() else { return };
         let screen = ctx.content_rect();
-        let t = fx::ease(((ctx.input(|i| i.time) - v.opened) as f32 / secs).min(1.0));
+        // the photo grows out of its place in the chat and goes back into it
+        let dt = motion::since(v.at, v.at == 0.0);
+        v.at = motion::now();
+        let goal = if v.closing { 0.0 } else { 1.0 };
+        let moving = match motion::tuned(if v.closing { Tuning::new(0.34, 1.0) } else { Tuning::new(0.42, 0.82) }) {
+            Some(t) => v.grow.step(goal, t, dt),
+            None => {
+                v.grow.set(goal);
+                false
+            }
+        };
+        if moving {
+            ctx.request_repaint();
+        }
+        if v.closing && v.grow.value < 0.01 {
+            self.viewer = None;
+            return;
+        }
+        let grown = v.grow.value;
+        let t = grown.clamp(0.0, 1.0);
+        let from = v.from;
         let (id, path) = v.items.get(v.idx).cloned().unwrap_or_default();
+        let path = path.filter(|p| std::path::Path::new(p).exists());
         let chat = v.chat.clone();
         let n = v.items.len();
         let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
@@ -806,7 +842,7 @@ impl App {
         let mut new_zoom: Option<(f32, Vec2)> = None;
         let mut actions = vec![];
         let failed = self.failed_downloads.contains(&id);
-        egui::Area::new(egui::Id::unique("viewer")).fixed_pos(screen.min).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Area::new(egui::Id::unique("viewer")).fade_in(false).fixed_pos(screen.min).order(egui::Order::Foreground).show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha((240.0 * t) as u8));
             let top = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), 60.0));
@@ -835,9 +871,19 @@ impl App {
                     s = Vec2::new(s.y, s.x);
                 }
                 let fit = (stage.width() / s.x).min(stage.height() / s.y).min(if full_ready { 1.0 } else { 40.0 });
-                let size = s * fit * zoom * (0.94 + 0.06 * t);
-                img_rect = egui::Rect::from_center_size(stage.center() + pan, size);
+                img_rect = egui::Rect::from_center_size(stage.center() + pan, s * fit * zoom);
+                if grown != 1.0 {
+                    let small = match from {
+                        // the same picture, as large as its place in the chat
+                        Some(f) => egui::Rect::from_center_size(f.center(), img_rect.size() * (f.width() / img_rect.width()).max(f.height() / img_rect.height())),
+                        None => egui::Rect::from_center_size(img_rect.center(), img_rect.size() * 0.86),
+                    };
+                    img_rect = egui::Rect::from_min_max(small.min + (img_rect.min - small.min) * grown, small.max + (img_rect.max - small.max) * grown);
+                }
                 let mut im = egui::Image::new(tx).corner_radius(if zoom <= 1.01 { 6 } else { 0 });
+                if from.is_none() {
+                    im = im.tint(Color32::WHITE.gamma_multiply(t));
+                }
                 if rot != 0 {
                     im = im.rotate(rot as f32 * std::f32::consts::FRAC_PI_2, Vec2::splat(0.5));
                 }
@@ -990,6 +1036,10 @@ impl App {
             v.pan += drag;
             if let Some(i) = go {
                 v.idx = i;
+                // the next one settles into place from a little smaller
+                v.from = None;
+                v.grow.set(0.75);
+                v.at = 0.0;
                 v.zoom = 1.0;
                 v.pan = Vec2::ZERO;
                 v.rot = 0;
@@ -997,8 +1047,10 @@ impl App {
         }
         let close_now = close || actions.iter().any(|a| matches!(a, Action::Forward(_)));
         self.run_actions(ctx, &chat, actions);
-        if close_now {
-            self.viewer = None;
+        if close_now && let Some(v) = self.viewer.as_mut() {
+            // back into the chat only if that picture is still there
+            v.from = if v.zoom > 1.01 { None } else { v.items.get(v.idx).and_then(|i| self.media_rects.get(&i.0)).copied().filter(|r| screen.intersects(*r)) };
+            v.closing = true;
         }
     }
 
@@ -1066,7 +1118,6 @@ impl App {
         let act = |app: &mut App, a: ChatAct| {
             let _ = app.cmd.send(Cmd::ChatAction { chat: c.jid.clone(), action: a });
         };
-        ui.set_width(230.0);
         if menu_item(ui, icons::PUSH_PIN, if c.pinned { "Unpin chat" } else { "Pin chat" }, false) {
             act(self, ChatAct::Pin(!c.pinned));
             ui.close();

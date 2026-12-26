@@ -48,6 +48,10 @@ pub enum UiEvent {
     /// `who`: the sender's jid in groups
     Typing { chat: String, typing: bool, who: Option<String>, audio: bool },
     Call(CallUi),
+    /// who is in the group call (without us)
+    CallPeople(Vec<CallPerson>),
+    /// our own picture: camera on, screen shared
+    CallVideo { camera: bool, screen: bool },
     AvatarReady { jid: String, path: Option<String> },
     AvatarChanged(String),
     VideoUpgradeRequest,
@@ -71,6 +75,17 @@ pub enum UiEvent {
     Privacy(Vec<(String, String)>),
     AvatarExpired(String),
     LinkPreview { url: String, title: String, descr: String, thumb: Option<Vec<u8>> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallPerson {
+    pub jid: String,
+    /// as in `video::Frames::remote`
+    pub video_key: String,
+    pub name: String,
+    pub joined: bool,
+    pub sharing: bool,
+    pub hand: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +142,8 @@ pub enum Cmd {
     Hangup,
     SetMuted(bool),
     SetCamera(bool),
+    /// share a screen or window (None: stop)
+    ShareScreen(Option<video::ScreenSource>),
     AcceptVideoUpgrade,
     FetchAvatar(String),
     /// full-size profile picture, for the viewer
@@ -176,7 +193,10 @@ pub struct LinkPreviewData {
 }
 
 struct VideoIo {
-    _camera: Option<video::Guard>,
+    /// camera or screen; both write into `feed`
+    source: Option<video::Guard>,
+    screen: bool,
+    feed: video::Feed,
     _decoder: video::Guard,
 }
 
@@ -189,6 +209,9 @@ struct ActiveCall {
     incoming: bool,
     started: i64,
     connected: bool,
+    group: bool,
+    /// the camera was on before the screen was shared: it comes back afterwards
+    camera_before: bool,
     upgrade: Option<VideoUpgradeToken>,
 }
 
@@ -229,6 +252,8 @@ struct Ctx {
     last_notify: Mutex<HashMap<String, Instant>>,
     pending_seq: AtomicU64,
     group_fetches: Mutex<std::collections::HashSet<String>>,
+    /// chats whose read receipts couldn't be sent (offline): sent on the next connection
+    unsent_reads: Mutex<std::collections::HashSet<String>>,
     calls: Mutex<Calls>,
     avatar_sem: tokio::sync::Semaphore,
     relink: tokio::sync::Notify,
@@ -290,6 +315,7 @@ async fn run(
         last_notify: Mutex::new(HashMap::new()),
         pending_seq: AtomicU64::new(0),
         group_fetches: Mutex::new(Default::default()),
+        unsent_reads: Mutex::new(Default::default()),
         calls: Mutex::new(Calls::default()),
         avatar_sem: tokio::sync::Semaphore::new(3),
         relink: tokio::sync::Notify::new(),
@@ -409,30 +435,52 @@ async fn norm(client: &Client, jid: &Jid) -> Jid {
     j
 }
 
-/// How far this computer's clock is behind WhatsApp's (seconds). A PC whose clock is off (a
-/// dual-boot with Linux/macOS commonly leaves Windows hours behind) used to stamp your own
-/// messages hours early, so they sorted above messages they answered.
+/// How far WhatsApp's clock is ahead of this computer's (seconds). A PC whose clock is off (a
+/// dual-boot, or anything that changes the Windows time) used to stamp your own messages with
+/// the wrong time, so they sorted in the wrong place.
 static CLOCK_SKEW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-/// Largest (server time − our time) seen since connecting; i64::MIN = none yet.
-static SKEW_SEEN: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+/// (wall clock − monotonic clock) when CLOCK_SKEW was last set: if the PC clock is changed in
+/// between, now() notices at once instead of waiting for the next measurement.
+static SKEW_BASE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
 
-/// Feed a server timestamp from something that just happened (a message or receipt arriving
-/// now). Messages can only be older than "now", never newer, so the largest gap seen is the
-/// best guess of how far our clock is off.
-pub fn saw_server_time(server_ts: i64) {
+fn wall_minus_mono() -> i64 {
+    static START: std::sync::OnceLock<(std::time::Instant, i64)> = std::sync::OnceLock::new();
+    let (i0, w0) = *START.get_or_init(|| (std::time::Instant::now(), chrono::Utc::now().timestamp()));
+    let mono = w0 + i0.elapsed().as_secs() as i64;
+    chrono::Utc::now().timestamp() - mono
+}
+
+/// The library measures the server's clock at login and on every keepalive ping (about every
+/// 20 seconds), against the PC clock at that moment: copy it.
+fn set_skew(offset_s: i64) {
     use std::sync::atomic::Ordering::Relaxed;
-    if server_ts <= 0 {
-        return;
+    // a few seconds is network delay / normal drift
+    let skew = if offset_s.abs() >= 5 { offset_s } else { 0 };
+    SKEW_BASE.store(wall_minus_mono(), Relaxed);
+    if CLOCK_SKEW.swap(skew, Relaxed) != skew {
+        log::info!("PC clock is {}s off WhatsApp's: using WhatsApp's time", -skew);
     }
-    let d = server_ts - chrono::Utc::now().timestamp();
-    let prev = SKEW_SEEN.fetch_max(d, Relaxed);
-    let best = prev.max(d);
-    // small differences are network delay. Only a clock that's clearly *behind* can be told
-    // apart (something stamped later than our "now" can't be an old, delayed message).
-    let skew = if best > 90 { best } else { 0 };
-    if CLOCK_SKEW.swap(skew, Relaxed) != skew && skew != 0 {
-        log::warn!("this PC's clock is {}s off WhatsApp's: correcting timestamps", -skew);
+}
+
+fn clock_moved() -> bool {
+    let base = SKEW_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    base != i64::MIN && (wall_minus_mono() - base).abs() >= 5
+}
+
+/// Now, by WhatsApp's clock.
+pub fn now() -> i64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let wall = chrono::Utc::now().timestamp();
+    let mut skew = CLOCK_SKEW.load(Relaxed);
+    let base = SKEW_BASE.load(Relaxed);
+    if base != i64::MIN {
+        // the PC clock was moved since the last measurement: undo the move
+        let jump = wall_minus_mono() - base;
+        if jump.abs() >= 5 {
+            skew -= jump;
+        }
     }
+    wall + skew
 }
 
 /// Once per run, when the clock turns out to be off: your own recent messages that were stamped
@@ -456,10 +504,6 @@ fn repair_skewed_rows(ctx: &Arc<Ctx>) {
     }
 }
 
-/// Now, by WhatsApp's clock.
-pub fn now() -> i64 {
-    chrono::Utc::now().timestamp() + CLOCK_SKEW.load(std::sync::atomic::Ordering::Relaxed)
-}
 
 /// What we keep from a message: kind, display text, thumbnail, and whether the raw proto
 /// must be stored so the media can be downloaded later.
@@ -624,8 +668,37 @@ async fn on_event(ctx: &Arc<Ctx>, event: &Event, client: &Arc<Client>) -> Result
         Event::PairError(e) => ctx.send(UiEvent::Error(format!("Pairing failed: {e:?}"))),
         Event::Connected(_) => {
             ctx.send(UiEvent::Connected);
-            // fresh estimate of the clock difference for this connection
-            SKEW_SEEN.store(i64::MIN, std::sync::atomic::Ordering::Relaxed);
+            // follow the library's measurement of the server clock (login + every keepalive)
+            {
+                use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+                static WATCHING: AtomicBool = AtomicBool::new(false);
+                let cl = client.clone();
+                if !WATCHING.swap(true, Relaxed) {
+                    tokio::spawn(async move {
+                        let mut last = 0i64;
+                        let mut jumped_at: Option<std::time::Instant> = None;
+                        loop {
+                            // only a new measurement counts (between them, now() itself
+                            // notices the PC clock being moved)
+                            let ms = cl.server_time_offset_ms();
+                            if ms != 0 && ms != last {
+                                last = ms;
+                                jumped_at = None;
+                                set_skew((ms as f64 / 1000.0).round() as i64);
+                            } else if ms != 0 && clock_moved() {
+                                // the clock "moved" but a minute of pings still measure the same
+                                // difference: it was the PC sleeping, not the clock changing
+                                let t = *jumped_at.get_or_insert_with(std::time::Instant::now);
+                                if t.elapsed() > Duration::from_secs(60) {
+                                    jumped_at = None;
+                                    set_skew((ms as f64 / 1000.0).round() as i64);
+                                }
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    });
+                }
+            }
             // who's who: copy the library's lid ↔ phone table (far fuller than ours) now and
             // every few minutes, so replies, mentions and senders show names, not @lid ids
             if let Some(lid) = client.lid() {
@@ -640,6 +713,43 @@ async fn on_event(ctx: &Arc<Ctx>, event: &Event, client: &Arc<Client>) -> Result
                         c2.send(UiEvent::NamesChanged);
                         tokio::time::sleep(Duration::from_secs(300)).await;
                     }
+                });
+            }
+            {
+                let (c2, cl2) = (ctx.clone(), client.clone());
+                tokio::spawn(async move {
+                    let unsent = std::mem::take(&mut *c2.unsent_reads.lock());
+                    for chat in unsent {
+                        send_reads(&c2, &cl2, &chat, 0).await;
+                    }
+                    if db::kv_get(&c2.db.lock(), "read_repair1").is_some() {
+                        return;
+                    }
+                    let me: Vec<String> = [cl2.pn(), cl2.lid()].into_iter().flatten().map(|j| j.to_non_ad().to_string()).collect();
+                    if me.is_empty() {
+                        return;
+                    }
+                    let c3 = c2.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let mut conn = c3.db.lock();
+                        let done = conn.transaction().map_err(anyhow::Error::from).and_then(|tx| {
+                            let n = crate::db_extra::repair_reads(&tx, &me)?;
+                            tx.commit()?;
+                            Ok(n)
+                        });
+                        match done {
+                            Ok((chats, ticks)) => log::info!("read state repaired: {chats} chats, {ticks} ticks"),
+                            Err(e) => log::warn!("read state not repaired: {e:#}"),
+                        }
+                    })
+                    .await;
+                    c2.send(UiEvent::ChatsChanged);
+                    // chats read on the phone whose messages we never got: ask for the current
+                    // list of read chats once, when the first sync has settled
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    resync_favorites(&c2, &cl2).await;
+                    let _ = db::kv_set(&c2.db.lock(), "read_repair1", "1");
+                    c2.send(UiEvent::ChatsChanged);
                 });
             }
             // Favourites starred before this build were dropped during the first sync: fetch
@@ -719,28 +829,44 @@ async fn on_event(ctx: &Arc<Ctx>, event: &Event, client: &Arc<Client>) -> Result
         Event::Receipt(r) => {
             let (status, kind) = match r.r#type {
                 ReceiptType::Delivered => (db::ST_DELIVERED, 0u8),
-                ReceiptType::Read => (db::ST_READ, 1),
-                ReceiptType::Played => (db::ST_READ, 2),
+                ReceiptType::Read | ReceiptType::ReadSelf => (db::ST_READ, 1),
+                ReceiptType::Played | ReceiptType::PlayedSelf => (db::ST_READ, 2),
                 _ => return Ok(()),
             };
-            let chat = norm(client, &r.source.chat).await.to_string();
             let ids: Vec<String> = r.message_ids.iter().map(|i| i.to_string()).collect();
-            if r.source.is_from_me {
-                // read on our phone / another device: the chat is read here too
-                if kind >= 1 {
-                    let conn = ctx.db.lock();
-                    let theirs: bool = ids.iter().any(|id| {
-                        conn.query_row("SELECT from_me = 0 FROM messages WHERE chat = ?1 AND id = ?2", rusqlite::params![chat, id], |r| r.get::<_, bool>(0)).unwrap_or(false)
-                    });
-                    if theirs {
-                        db::set_unread(&conn, &chat, 0)?;
-                        crate::db_extra::set_read_mark(&conn, &chat);
-                        drop(conn);
-                        ctx.send(UiEvent::ChatsChanged);
+            let mine = r.source.is_from_me || is_me(client, &r.source.sender) || is_me(client, &r.source.chat);
+            if mine {
+                // read on our phone / another device: the chat is read here too. In a direct chat
+                // the receipt comes from ourselves and names the chat as its recipient.
+                if kind == 0 {
+                    return Ok(());
+                }
+                let chat = match &r.source.recipient {
+                    Some(to) => Some(norm(client, to).await.to_string()),
+                    None if !is_me(client, &r.source.chat) => Some(norm(client, &r.source.chat).await.to_string()),
+                    None => None,
+                };
+                let conn = ctx.db.lock();
+                let (mut target, mut upto) = (chat, None);
+                for id in &ids {
+                    let row = match &target {
+                        Some(c) => conn.query_row("SELECT chat, ts FROM messages WHERE chat = ?1 AND id = ?2 AND from_me = 0", [c, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))),
+                        None => conn.query_row("SELECT chat, ts FROM messages WHERE id = ?1 AND from_me = 0", [id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))),
+                    };
+                    if let Ok((c, ts)) = row {
+                        target = Some(c);
+                        upto = Some(upto.unwrap_or(0).max(ts));
                     }
+                }
+                if let Some(chat) = target {
+                    // a message we don't have yet (both arrive after being offline): go by when it was read
+                    crate::db_extra::read_upto(&conn, &chat, upto.unwrap_or(r.timestamp.timestamp()))?;
+                    drop(conn);
+                    ctx.send(UiEvent::ChatsChanged);
                 }
                 return Ok(());
             }
+            let chat = norm(client, &r.source.chat).await.to_string();
             // who saw it (message info). Group receipts don't always come flagged as group
             // receipts, so go by the chat's address too.
             let is_group = r.source.is_group || chat.ends_with("@g.us");
@@ -756,7 +882,6 @@ async fn on_event(ctx: &Arc<Ctx>, event: &Event, client: &Arc<Client>) -> Result
             } else {
                 chat.clone()
             };
-            saw_server_time(r.timestamp.timestamp());
             crate::db_extra::save_receipt(&ctx.db.lock(), &chat, &ids, &who, kind, r.timestamp.timestamp());
             if is_group && status == db::ST_READ {
                 // blue ticks only once everyone else in the group has read it (like WhatsApp)
@@ -776,8 +901,16 @@ async fn on_event(ctx: &Arc<Ctx>, event: &Event, client: &Arc<Client>) -> Result
                 ctx.send(UiEvent::ChatChanged(chat));
                 return Ok(());
             }
-            db::update_status(&ctx.db.lock(), &chat, &ids, status)?;
+            {
+                let conn = ctx.db.lock();
+                db::update_status(&conn, &chat, &ids, status)?;
+                if !is_group && status == db::ST_READ {
+                    crate::db_extra::read_before(&conn, &chat, &ids);
+                }
+            }
             ctx.send(UiEvent::ChatChanged(chat));
+            // the ticks in the chat list
+            ctx.send(UiEvent::ChatsChanged);
         }
         Event::Presence(p) => {
             let jid = norm(client, &p.from).await.to_string();
@@ -828,11 +961,18 @@ async fn on_event(ctx: &Arc<Ctx>, event: &Event, client: &Arc<Client>) -> Result
             ctx.send(UiEvent::ChatsChanged);
         }
         Event::MarkChatAsReadUpdate(u) => {
+            let jid = norm(client, &u.jid).await.to_string();
+            // how far it was read: the newest message the other device had then
+            let upto = u.action.message_range.as_option().and_then(|r| r.last_message_timestamp).filter(|t| *t > 0).map(norm_ts).unwrap_or(u.timestamp.timestamp());
+            let conn = ctx.db.lock();
             if u.action.read == Some(true) {
-                let jid = norm(client, &u.jid).await.to_string();
-                db::set_unread(&ctx.db.lock(), &jid, 0)?;
-                ctx.send(UiEvent::ChatsChanged);
+                crate::db_extra::read_upto(&conn, &jid, upto)?;
+            } else if u.action.read == Some(false) && crate::db_extra::newest_ts(&conn, &jid) <= upto.max(u.timestamp.timestamp()) {
+                // marked as unread by hand, and nothing has happened there since
+                conn.execute("UPDATE chats SET unread = MAX(unread, 1) WHERE jid = ?1", [&jid])?;
             }
+            drop(conn);
+            ctx.send(UiEvent::ChatsChanged);
         }
         Event::GroupUpdate(g) => {
             let (ctx, client, jid) = (ctx.clone(), client.clone(), g.group_jid.clone());
@@ -877,7 +1017,6 @@ async fn handle_message(ctx: &Arc<Ctx>, client: &Arc<Client>, msg: &wa::Message,
     let sender = norm(client, &src.sender).await;
     let sender_s = sender.to_string();
     let ts = info.timestamp.timestamp();
-    saw_server_time(ts);
     repair_skewed_rows(ctx);
 
     if !src.is_from_me && !info.push_name.is_empty() && !is_group {
@@ -958,13 +1097,11 @@ async fn handle_message(ctx: &Arc<Ctx>, client: &Arc<Client>, msg: &wa::Message,
                     },
                 )?;
                 if inserted {
-                    let add = if !src.is_from_me && !(live && is_open) { 1 } else { 0 };
+                    let add = if !src.is_from_me && !(live && is_open) && ts > crate::db_extra::read_upto_ts(&conn, &chat_s) { 1 } else { 0 };
                     db::touch_chat(&conn, &chat_s, ts, &preview_txt, add)?;
                     if src.is_from_me {
-                        db::set_unread(&conn, &chat_s, 0)?;
-                        if live {
-                            crate::db_extra::set_read_mark(&conn, &chat_s);
-                        }
+                        crate::db_extra::read_upto(&conn, &chat_s, ts)?;
+                        crate::db_extra::settle_ticks(&conn, &chat_s, &info.id);
                     }
                 }
                 inserted
@@ -1017,35 +1154,57 @@ async fn handle_message(ctx: &Arc<Ctx>, client: &Arc<Client>, msg: &wa::Message,
 /// Send read receipts for every incoming message in `chat` that hasn't had one yet
 /// (WhatsApp needs one per message, or the sender sees some as unread).
 async fn send_reads(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: &str, fallback: i64) {
-    let (raw, is_group, rows) = {
+    let (raw, is_group, rows, unread) = {
         let conn = ctx.db.lock();
+        let unread: i64 = conn.query_row("SELECT unread FROM chats WHERE jid = ?1", [chat], |r| r.get(0)).unwrap_or(0);
         let _ = db::set_unread(&conn, chat, 0);
         let Ok(Some((raw, _, is_group))) = db::chat_info(&conn, chat) else { return };
         let rows = crate::db_extra::unreceipted(&conn, chat, fallback);
+        let newest = crate::db_extra::newest_ts(&conn, chat);
+        let _ = crate::db_extra::read_upto(&conn, chat, newest);
         crate::db_extra::set_read_mark(&conn, chat);
-        (raw, is_group, rows)
+        (raw, is_group, rows, unread)
     };
+    let Ok(chat_jid) = raw.parse::<Jid>() else { return };
     if rows.is_empty() {
+        // unread, but its messages never reached this computer: tell the phone the chat is read
+        if unread > 0
+            && !chat.ends_with("@newsletter")
+            && let Err(e) = client.chat_actions().mark_chat_as_read(&chat_jid, true, None).await
+        {
+            log::info!("chat not marked as read: {e:?}");
+        }
         return;
     }
-    let Ok(chat_jid) = raw.parse::<Jid>() else { return };
     // group receipts are split per sender
     let mut by_sender: HashMap<String, Vec<String>> = HashMap::new();
+    let oldest = rows.iter().map(|r| r.0).min().unwrap_or(0);
     for (_, id, s) in rows {
         if !id.starts_with("sys-") {
             by_sender.entry(if is_group { s } else { String::new() }).or_default().push(id);
         }
     }
+    let mut failed = false;
     for (sender, ids) in by_sender {
         let sj = sender.parse::<Jid>().ok();
         for chunk in ids.chunks(50) {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            // best-effort (e.g. offline)
             if let Err(e) = client.mark_as_read(&chat_jid, sj.as_ref(), &refs).await {
                 log::info!("read receipt not sent: {e:#}");
+                failed = true;
             }
         }
     }
+    if failed {
+        // offline: keep them, they go out once we're connected again
+        let _ = ctx.db.lock().execute("UPDATE read_mark SET rowid = MIN(rowid, ?2) WHERE chat = ?1", rusqlite::params![chat, oldest - 1]);
+        ctx.unsent_reads.lock().insert(chat.to_string());
+    }
+}
+
+/// Is this one of our own addresses (phone number or hidden id, any device)?
+fn is_me(client: &Client, j: &Jid) -> bool {
+    [client.pn(), client.lid()].into_iter().flatten().any(|m| m.user == j.user && m.server == j.server)
 }
 
 fn maybe_notify(ctx: &Arc<Ctx>, chat: &str, body: &str) {
@@ -1206,7 +1365,11 @@ async fn handle_history(ctx: &Arc<Ctx>, client: &Arc<Client>, h: &whatsapp_rust:
                 db::set_chat_name(&tx, &chat, name)?;
             }
             if let Some(n) = c.unread_count {
-                db::set_unread(&tx, &chat, n as i64)?;
+                // an old copy of the chat must not bring back what has been read since
+                let last = c.conversation_timestamp.or(c.last_msg_timestamp).unwrap_or(0) as i64;
+                if last > crate::db_extra::read_upto_ts(&tx, &chat) {
+                    db::set_unread(&tx, &chat, n as i64)?;
+                }
             }
             if c.archived == Some(true) {
                 db::set_flag(&tx, &chat, "archived", 1)?;
@@ -1547,6 +1710,7 @@ async fn on_cmd(ctx: &Arc<Ctx>, client: &Arc<Client>, cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::SetCamera(on) => set_camera(ctx, on).await?,
+        Cmd::ShareScreen(what) => share_screen(ctx, what).await?,
         Cmd::AcceptVideoUpgrade => set_camera(ctx, true).await?,
         Cmd::SendSticker { chat, sha } => send_sticker(ctx, client, chat, sha).await?,
         Cmd::DownloadSticker(sha) => download_sticker(ctx, client, sha).await?,
@@ -2390,6 +2554,11 @@ async fn download_sticker(ctx: &Arc<Ctx>, client: &Arc<Client>, sha: String) -> 
     Ok(())
 }
 
+/// The wave the sender's phone put into a voice message (`media`: the stored message).
+pub fn sent_waveform(media: &[u8]) -> Option<Vec<u8>> {
+    wa::Message::decode_from_slice(media).ok()?.audio_message.as_option()?.waveform.as_ref().map(|w| w.to_vec())
+}
+
 async fn send_voice(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, note: voice::VoiceNote) -> Result<()> {
     let local = ctx.media_dir.join(format!("out-voice-{}.ogg", now()));
     tokio::fs::write(&local, &note.ogg).await?;
@@ -2636,16 +2805,29 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
 async fn on_call_stanza(ctx: &Arc<Ctx>, client: &Arc<Client>, ic: &IncomingCall) -> Result<()> {
     match &ic.action {
         CallAction::Offer { call_id, is_video, group_jid, caller_pn, .. } => {
+            // a group call we can join carries the list of who's in it
+            let group_jid = group_jid.clone().or_else(|| ic.group.as_ref().and_then(|g| g.group_jid.clone()));
+            let joinable_group = ic.group.is_some();
             if ic.offline {
                 return Ok(()); // replayed from the offline queue, already dead
             }
             let who = caller_pn.clone().unwrap_or_else(|| ic.from.clone());
             let chat = norm(client, &who).await.to_string();
             let name = ic.notify.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| db::display_name(&ctx.db.lock(), &chat));
-            if group_jid.is_some() {
-                notify_now(&format!("Group call from {name}"), "Group calls aren't supported in LiteWA yet — answer on your phone.");
+            if group_jid.is_some() && !joinable_group {
+                notify_now(&format!("Group call from {name}"), "This call can only be answered on your phone.");
                 return Ok(());
             }
+            // in a group: ring as the group, and say who's calling
+            let (chat, name) = match &group_jid {
+                Some(g) => {
+                    let g = g.to_string();
+                    let title = db::display_name(&ctx.db.lock(), &g);
+                    (g, format!("{title} · {name}"))
+                }
+                None if joinable_group => (chat, format!("{name} and others")),
+                None => (chat, name),
+            };
             {
                 let mut c = ctx.calls.lock();
                 if c.active.is_some() || c.ringing.is_some() {
@@ -2674,6 +2856,10 @@ async fn on_call_stanza(ctx: &Arc<Ctx>, client: &Arc<Client>, ic: &IncomingCall)
             }
         }
         CallAction::Reject { call_id, .. } | CallAction::Terminate { call_id, .. } => {
+            // one member declining or leaving doesn't end a group call (watch_call sees the end)
+            if ctx.calls.lock().active.as_ref().is_some_and(|a| a.group && a.handle.call_id() == call_id) {
+                return Ok(());
+            }
             clear_ringing(ctx, call_id);
             let ended = {
                 let mut c = ctx.calls.lock();
@@ -2709,20 +2895,23 @@ async fn end_call(ctx: &Arc<Ctx>, a: ActiveCall) {
     let result = if a.connected { "answered" } else if a.incoming { "missed" } else { "unanswered" };
     let _ = db::log_call(&ctx.db.lock(), a.handle.call_id(), &a.chat, a.incoming, a.video.is_some(), a.started, result, dur);
     a.handle.hangup().await;
-    *ctx.shared.video.local.lock() = None;
-    *ctx.shared.video.remote.lock() = None;
+    ctx.shared.video.clear();
+    ctx.send(UiEvent::CallPeople(vec![]));
     ctx.send(UiEvent::CallsChanged);
     ctx.send(UiEvent::Call(CallUi::Idle));
 }
 
 /// When the media task ends (remote hangup, network loss…), drop our state and tell the UI.
 /// Also forwards the peer's "switch to video" requests.
-fn watch_call(ctx: &Arc<Ctx>, handle: CallHandle) {
+fn watch_call(ctx: &Arc<Ctx>, client: &Arc<Client>, handle: CallHandle) {
+    let client = client.clone();
     let (ctx2, h2) = (ctx.clone(), handle.clone());
     tokio::spawn(async move {
         let events = h2.events();
+        group_people(&ctx2, &client, &h2).await;
         while let Ok(ev) = events.recv().await {
             match ev {
+                CallEvent::GroupUpdated(_) | CallEvent::ScreenShareChanged { .. } | CallEvent::HandRaised { .. } => group_people(&ctx2, &client, &h2).await,
                 CallEvent::VideoStateChanged { upgrade_token: Some(t), .. } => {
                     if let Some(a) = ctx2.calls.lock().active.as_mut()
                         && a.handle.call_id() == h2.call_id()
@@ -2735,6 +2924,7 @@ fn watch_call(ctx: &Arc<Ctx>, handle: CallHandle) {
                 CallEvent::RelayAllocateFailed(_) | CallEvent::RelayAllocateTimedOut | CallEvent::RelayReconnectTimedOut => {
                     ctx2.send(UiEvent::Error("Call connection failed".into()));
                 }
+                CallEvent::OutboundMediaDropped { video_access_units, .. } if video_access_units > 0 => video::note_congestion(video_access_units),
                 _ => {}
             }
         }
@@ -2752,18 +2942,48 @@ fn watch_call(ctx: &Arc<Ctx>, handle: CallHandle) {
     });
 }
 
-/// Camera (optional) + decoder for a video call.
-fn video_endpoints(ctx: &Arc<Ctx>, camera: bool) -> Result<(VideoIo, async_channel::Receiver<Vec<u8>>, async_channel::Sender<whatsapp_rust::voip::VideoFrame>)> {
-    let (dec_guard, sink) = video::start_decoder(ctx.shared.video.clone(), ctx.repaint_fn())?;
-    let (cam_guard, src) = if camera {
-        let (g, rx) = video::start_camera(ctx.shared.video.clone(), ctx.repaint_fn())?;
-        (Some(g), rx)
-    } else {
-        // camera off: an idle source (the call keeps the video plane open)
-        let (_tx, rx) = async_channel::bounded(1);
-        (None, rx)
+/// Tells the UI who is in the group call; the call counts as answered once somebody joined.
+async fn group_people(ctx: &Arc<Ctx>, client: &Arc<Client>, handle: &CallHandle) {
+    let Some(state) = handle.group_state() else { return };
+    let Some(snap) = state.snapshot() else { return };
+    let me: Vec<Jid> = [client.lid(), client.pn()].into_iter().flatten().map(|j| j.to_non_ad()).collect();
+    let mut people = vec![];
+    for p in &snap.participants {
+        let j = p.jid.to_non_ad();
+        if me.contains(&j) || p.pn.as_ref().is_some_and(|x| me.contains(&x.to_non_ad())) {
+            continue;
+        }
+        let jid = norm(client, p.pn.as_ref().unwrap_or(&j)).await.to_string();
+        let name = db::display_name(&ctx.db.lock(), &jid);
+        let sharing = state.screen_shares().get(&j).is_some_and(|s| s.state == whatsapp_rust::voip::ScreenShareState::Started);
+        people.push(CallPerson { jid, video_key: j.to_string(), name, joined: p.is_connected(), sharing, hand: state.raised_hands().contains(&j) });
+    }
+    people.sort_by_key(|p| (!p.joined, p.name.to_lowercase()));
+    let answered = people.iter().any(|p| p.joined);
+    // someone who left takes their picture with them
+    ctx.shared.video.remote.lock().retain(|k, _| k.is_empty() || people.iter().any(|p| p.joined && p.video_key == *k));
+    ctx.send(UiEvent::CallPeople(people));
+    let up = {
+        let mut c = ctx.calls.lock();
+        c.active.as_mut().filter(|a| answered && !a.connected && a.handle.call_id() == handle.call_id()).map(|a| {
+            a.connected = true;
+            a.started = now();
+            (a.chat.clone(), a.name.clone(), a.video.is_some())
+        })
     };
-    Ok((VideoIo { _camera: cam_guard, _decoder: dec_guard }, src, sink))
+    if let Some((chat, name, video)) = up {
+        let _ = db::log_call(&ctx.db.lock(), handle.call_id(), &chat, false, video, now(), "answered", 0);
+        ctx.send(UiEvent::Call(CallUi::Active { chat, name, since: now(), video }));
+    }
+}
+
+/// Camera (optional) + decoder for a video call.
+fn video_endpoints(ctx: &Arc<Ctx>, camera: bool) -> Result<(VideoIo, video::CameraFeed, async_channel::Sender<whatsapp_rust::voip::VideoFrame>)> {
+    let (dec_guard, sink) = video::start_decoder(ctx.shared.video.clone(), ctx.repaint_fn())?;
+    let (feed, src) = video::feed();
+    // camera off: nothing is sent, the call keeps the video plane open
+    let source = camera.then(|| video::start_camera(ctx.shared.video.clone(), ctx.repaint_fn(), feed.clone())).transpose()?;
+    Ok((VideoIo { source, screen: false, feed, _decoder: dec_guard }, src, sink))
 }
 
 async fn start_call(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, video: bool) -> Result<()> {
@@ -2771,19 +2991,30 @@ async fn start_call(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, video: b
         return Err(anyhow!("already in a call"));
     }
     let jid: Jid = chat.parse().map_err(|e| anyhow!("bad jid: {e:?}"))?;
+    let group = jid.is_group();
     let name = db::display_name(&ctx.db.lock(), &chat);
     ctx.send(UiEvent::Call(CallUi::Outgoing { chat: chat.clone(), name: name.clone(), video }));
     let started = async {
         let (io, mic, play) = audio::start()?;
         let voip = client.voip();
-        let mut b = voip.call(&jid).audio(mic, play);
         let mut vio = None;
+        let mut ends = None;
         if video {
             let (v, src, sink) = video_endpoints(ctx, true)?;
-            b = b.video(src, sink);
+            ends = Some((src, sink));
             vio = Some(v);
         }
-        let handle = b.start().await.map_err(|e| anyhow!("call failed: {e}"))?;
+        // the same steps for a person and for a group, but different builder types
+        macro_rules! place {
+            ($b:expr) => {{
+                let mut b = $b.audio(mic, play);
+                if let Some((src, sink)) = ends {
+                    b = b.video(src, sink);
+                }
+                b.start().await.map_err(|e| anyhow!("call failed: {e}"))?
+            }};
+        }
+        let handle = if group { place!(voip.group_call_by_id(&jid)) } else { place!(voip.call(&jid)) };
         anyhow::Ok((io, vio, handle))
     }
     .await;
@@ -2805,15 +3036,18 @@ async fn start_call(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, video: b
         incoming: false,
         started: now(),
         connected: false,
+        group,
+        camera_before: false,
         upgrade: None,
     });
-    watch_call(ctx, handle);
+    watch_call(ctx, client, handle);
     Ok(())
 }
 
 async fn accept_call(ctx: &Arc<Ctx>, client: &Arc<Client>, with_video: bool) -> Result<()> {
     let Some((ic, chat, name, offered_video)) = ctx.calls.lock().ringing.take() else { return Ok(()) };
     let video = with_video && offered_video;
+    let group = ic.group.is_some();
     let started = async {
         let (io, mic, play) = audio::start()?;
         let voip = client.voip();
@@ -2847,39 +3081,111 @@ async fn accept_call(ctx: &Arc<Ctx>, client: &Arc<Client>, with_video: bool) -> 
         incoming: true,
         started: now(),
         connected: true,
+        group,
+        camera_before: false,
         upgrade: None,
     });
     ctx.send(UiEvent::Call(CallUi::Active { chat, name, since: now(), video }));
-    watch_call(ctx, handle);
+    watch_call(ctx, client, handle);
     Ok(())
 }
 
 /// Turn the camera on/off mid-call (also answers a pending "switch to video" request).
 async fn set_camera(ctx: &Arc<Ctx>, on: bool) -> Result<()> {
-    let (handle, token, has_video, chat, name, since) = {
+    set_picture(ctx, if on { Picture::Camera } else { Picture::Off }).await
+}
+
+/// Share a screen or window, or go back to what was there before.
+async fn share_screen(ctx: &Arc<Ctx>, what: Option<video::ScreenSource>) -> Result<()> {
+    let back = ctx.calls.lock().active.as_ref().is_some_and(|a| a.camera_before);
+    set_picture(ctx, match what {
+        Some(w) => Picture::Screen(w),
+        None if back => Picture::Camera,
+        None => Picture::Off,
+    })
+    .await
+}
+
+enum Picture {
+    Off,
+    Camera,
+    Screen(video::ScreenSource),
+}
+
+/// Switches what we send as video.
+async fn set_picture(ctx: &Arc<Ctx>, want: Picture) -> Result<()> {
+    let (handle, token, feed, was_screen, chat, name, since, connected, group) = {
         let mut c = ctx.calls.lock();
         let Some(a) = c.active.as_mut() else { return Ok(()) };
-        (a.handle.clone(), a.upgrade.take(), a.video.is_some(), a.chat.clone(), a.name.clone(), a.started)
+        let was_screen = a.video.as_ref().is_some_and(|v| v.screen);
+        if matches!(want, Picture::Screen(_)) && !was_screen {
+            a.camera_before = a.video.as_ref().is_some_and(|v| v.source.is_some());
+        }
+        let feed = a.video.as_ref().map(|v| v.feed.clone());
+        (a.handle.clone(), a.upgrade.take(), feed, was_screen, a.chat.clone(), a.name.clone(), a.started, a.connected, a.group)
     };
-    if on && !has_video {
-        let (v, src, sink) = video_endpoints(ctx, true)?;
-        match token {
-            Some(t) => handle.accept_video(t, src, sink).await,
-            None => handle.start_video(src, sink).await,
-        }
-        .map_err(|e| anyhow!("video: {e}"))?;
-        if let Some(a) = ctx.calls.lock().active.as_mut() {
-            a.video = Some(v);
-        }
-    } else if !on && has_video {
-        handle.stop_video().await.map_err(|e| anyhow!("video: {e}"))?;
-        if let Some(a) = ctx.calls.lock().active.as_mut() {
-            a.video = None;
-        }
-        *ctx.shared.video.local.lock() = None;
-        *ctx.shared.video.remote.lock() = None;
+    let (camera, screen) = (matches!(want, Picture::Camera), matches!(want, Picture::Screen(_)));
+    if was_screen && !screen && group && let Err(e) = handle.stop_screen_share().await {
+        log::warn!("stop screen share: {e}");
     }
-    ctx.send(UiEvent::Call(CallUi::Active { chat, name, since, video: on }));
+    let video = if let Picture::Off = want {
+        if feed.is_some() {
+            // the guard goes first: camera light and capture off, whatever the network says
+            if let Some(a) = ctx.calls.lock().active.as_mut() {
+                a.video = None;
+            }
+            ctx.shared.video.clear();
+            handle.stop_video().await.map_err(|e| anyhow!("video: {e}"))?;
+        }
+        false
+    } else {
+        // no video yet: set up both directions first
+        let fresh = match &feed {
+            Some(_) => None,
+            None => Some(video_endpoints(ctx, false)?),
+        };
+        let out = feed.unwrap_or_else(|| fresh.as_ref().map(|f| f.0.feed.clone()).expect("either there or just made"));
+        // stop the old source before the new one starts: a camera can't be opened twice
+        if let Some(v) = ctx.calls.lock().active.as_mut().and_then(|a| a.video.as_mut()) {
+            v.source = None;
+        }
+        let (frames, repaint) = (ctx.shared.video.clone(), ctx.repaint_fn());
+        // starting a camera or a capture takes a moment: not on the async threads
+        let source = tokio::task::spawn_blocking(move || match want {
+            Picture::Screen(w) => video::start_screen(frames, repaint, out, w),
+            _ => video::start_camera(frames, repaint, out),
+        })
+        .await?;
+        let source = match source {
+            Ok(s) => s,
+            Err(e) => {
+                ctx.send(UiEvent::CallVideo { camera: false, screen: false });
+                return Err(e);
+            }
+        };
+        if let Some((mut io, src, sink)) = fresh {
+            match token {
+                Some(t) => handle.accept_video(t, src, sink).await,
+                None => handle.start_video(src, sink).await,
+            }
+            .map_err(|e| anyhow!("video: {e}"))?;
+            io.source = Some(source);
+            io.screen = screen;
+            if let Some(a) = ctx.calls.lock().active.as_mut() {
+                a.video = Some(io);
+            }
+        } else if let Some(v) = ctx.calls.lock().active.as_mut().and_then(|a| a.video.as_mut()) {
+            v.source = Some(source);
+            v.screen = screen;
+        }
+        // group calls say so; in a 1:1 call the screen simply takes the camera's place
+        if screen && group && let Err(e) = handle.start_screen_share(None).await {
+            log::warn!("screen share notice: {e}");
+        }
+        true
+    };
+    ctx.send(UiEvent::Call(if connected { CallUi::Active { chat, name, since, video } } else { CallUi::Outgoing { chat, name, video } }));
+    ctx.send(UiEvent::CallVideo { camera, screen });
     Ok(())
 }
 
@@ -3092,4 +3398,16 @@ pub fn media_size(blob: &[u8]) -> Option<u64> {
         .or_else(|| m.video_message.as_option().and_then(|x| x.file_length))
         .or_else(|| m.document_message.as_option().and_then(|x| x.file_length))
         .or_else(|| m.audio_message.as_option().and_then(|x| x.file_length))
+}
+
+#[cfg(test)]
+mod clock_tests {
+    #[test]
+    fn skew_applies() {
+        super::set_skew(3600);
+        let d = super::now() - chrono::Utc::now().timestamp();
+        assert!((3599..=3601).contains(&d), "{d}");
+        super::set_skew(2);
+        assert!((super::now() - chrono::Utc::now().timestamp()).abs() <= 1);
+    }
 }

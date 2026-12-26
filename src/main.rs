@@ -3,11 +3,14 @@
 #![recursion_limit = "512"]
 
 mod audio;
+mod dsp;
 mod player;
 mod sound;
 mod backend;
+mod claude;
 mod db;
 mod db_extra;
+mod transcribe;
 mod tray;
 mod ui;
 mod updater;
@@ -35,6 +38,12 @@ fn main() -> anyhow::Result<()> {
     if let Some(a) = &account {
         data_dir = data_dir.join("accounts").join(a);
     }
+    // LITEWA_SCREENSHOT=<folder>: work on a made-up copy that never connects to WhatsApp
+    // (README screenshots, trying out changes to the UI)
+    let demo = std::env::var_os("LITEWA_SCREENSHOT").map(std::path::PathBuf::from).filter(|p| p.is_absolute());
+    if let Some(d) = &demo {
+        data_dir = d.clone();
+    }
     let title = match &account {
         Some(a) => format!("LiteWA · {a}"),
         None => "LiteWA".to_string(),
@@ -49,8 +58,16 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     let shared = Arc::new(backend::Shared::default());
+    voice::register_call_decoder();
     let (ui_tx, ui_rx) = mpsc::channel();
-    let cmd_tx = backend::start(data_dir.clone(), shared.clone(), ui_tx);
+    let cmd_tx = if demo.is_some() {
+        std::mem::forget(ui_tx);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || while rx.blocking_recv().is_some() {});
+        tx
+    } else {
+        backend::start(data_dir.clone(), shared.clone(), ui_tx)
+    };
     let ui_db = db::open(&data_dir.join("cache.db"))?;
 
     let (icon, s) = tray::window_icon();
@@ -59,7 +76,7 @@ fn main() -> anyhow::Result<()> {
             .with_title(title)
             .with_app_id("litewa")
             .with_inner_size([1100.0, 720.0])
-            .with_min_inner_size([640.0, 420.0])
+            .with_min_inner_size([760.0, 440.0])
             .with_icon(egui::IconData { rgba: icon, width: s, height: s })
             .with_drag_and_drop(true)
             .with_visible(!(cfg!(windows) && std::env::args().any(|a| a == "--hidden"))),

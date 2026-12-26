@@ -284,6 +284,42 @@ impl SrtpReplayWindow {
     }
 }
 
+/// Rollover and replay state for each of the peer's streams (LiteWA: it used to be one for all, so a
+/// peer whose voice moved to another SSRC in the middle of a call was never heard again).
+#[derive(Default)]
+struct SrtpRecvStreams(Vec<(u32, RecvRocTracker, SrtpReplayWindow)>);
+
+const SRTP_RECV_STREAM_CAP: usize = 8;
+
+impl SrtpRecvStreams {
+    fn estimate_roc(&self, ssrc: u32, seq: u16) -> u32 {
+        self.0
+            .iter()
+            .find(|s| s.0 == ssrc)
+            .map_or_else(|| RecvRocTracker::default().estimate_roc(seq), |s| s.1.estimate_roc(seq))
+    }
+
+    /// Accept an AUTHENTICATED packet: `false` for a replay.
+    fn accept(&mut self, ssrc: u32, seq: u16, roc: u32) -> bool {
+        if !self.0.iter().any(|s| s.0 == ssrc) {
+            if self.0.len() >= SRTP_RECV_STREAM_CAP {
+                // authenticated, so a real stream of the peer: the oldest one makes room
+                self.0.remove(0);
+            }
+            self.0
+                .push((ssrc, RecvRocTracker::default(), SrtpReplayWindow::default()));
+        }
+        let Some((_, tracker, replay)) = self.0.iter_mut().find(|s| s.0 == ssrc) else {
+            return false;
+        };
+        if !replay.accept((u64::from(roc) << 16) | u64::from(seq)) {
+            return false;
+        }
+        tracker.commit_roc(roc, seq);
+        true
+    }
+}
+
 /// Per-stream RTCP Sender-Report state.
 struct SrtcpSender {
     keys: E2eSrtpKeys,
@@ -379,8 +415,11 @@ pub struct MediaPipeline {
     warp_mi_tag_len: usize,
     rtp: RtpStream,
     send_roc: RocTracker,
-    recv_roc: RecvRocTracker,
-    recv_rtp_replay: SrtpReplayWindow,
+    recv_streams: SrtpRecvStreams,
+    /// The peer's other streams under the same keys (video FEC, retransmission, app data), which
+    /// can carry its voice piggybacked, and its video while there is no video plane.
+    aux_recv_streams: SrtpRecvStreams,
+    video_recv_streams: SrtpRecvStreams,
     srtcp: SrtcpSender,
     recv_srtcp_keys: E2eSrtpKeys,
     recv_srtcp_replay: SrtcpReplayState,
@@ -434,8 +473,9 @@ impl MediaPipeline {
             warp_mi_tag_len: p.warp_mi_tag_len,
             rtp: RtpStream::new(p.ssrc, p.samples_per_packet, false),
             send_roc: RocTracker::default(),
-            recv_roc: RecvRocTracker::default(),
-            recv_rtp_replay: SrtpReplayWindow::default(),
+            recv_streams: SrtpRecvStreams::default(),
+            aux_recv_streams: SrtpRecvStreams::default(),
+            video_recv_streams: SrtpRecvStreams::default(),
             srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, false)?,
             recv_srtcp_keys: derive_srtcp_keys(
                 p.call_key,
@@ -495,8 +535,9 @@ impl MediaPipeline {
         };
         self.recv_keys = keys;
         self.recv_srtcp_keys = srtcp_keys;
-        self.recv_roc = RecvRocTracker::default();
-        self.recv_rtp_replay = SrtpReplayWindow::default();
+        self.recv_streams = SrtpRecvStreams::default();
+        self.aux_recv_streams = SrtpRecvStreams::default();
+        self.video_recv_streams = SrtpRecvStreams::default();
         self.recv_srtcp_replay = SrtcpReplayState::default();
         true
     }
@@ -572,8 +613,43 @@ impl MediaPipeline {
     pub fn unprotect_audio(&mut self, packet: &[u8]) -> Option<(RtpHeader, Vec<u8>)> {
         unprotect_srtp_packet(
             &self.recv_keys,
-            &mut self.recv_roc,
-            &mut self.recv_rtp_replay,
+            &mut self.recv_streams,
+            self.warp_mi_tag_len,
+            packet,
+        )
+    }
+
+    /// Accept a voice packet that came inside another of the peer's packets, which authenticated as
+    /// a whole: same replay and rollover state as [`Self::unprotect_audio`], so nothing plays twice.
+    pub(crate) fn accept_carried_audio(&mut self, header: &RtpHeader) -> bool {
+        let roc = self
+            .recv_streams
+            .estimate_roc(header.ssrc, header.sequence_number);
+        // a guessed index before the start would block everything after it
+        roc != u32::MAX
+            && self
+                .recv_streams
+                .accept(header.ssrc, header.sequence_number, roc)
+    }
+
+    /// One of the peer's packets that isn't voice for this pipeline, for the voice it may carry.
+    pub(crate) fn unprotect_auxiliary(&mut self, packet: &[u8]) -> Option<(RtpHeader, Vec<u8>)> {
+        unprotect_srtp_packet(
+            &self.recv_keys,
+            &mut self.aux_recv_streams,
+            self.warp_mi_tag_len,
+            packet,
+        )
+    }
+
+    /// One of the peer's video packets while the call has no video plane, for the voice it carries.
+    pub(crate) fn unprotect_video_without_plane(
+        &mut self,
+        packet: &[u8],
+    ) -> Option<(RtpHeader, Vec<u8>)> {
+        unprotect_srtp_packet(
+            &self.recv_keys,
+            &mut self.video_recv_streams,
             self.warp_mi_tag_len,
             packet,
         )
@@ -596,8 +672,7 @@ impl MediaPipeline {
 /// desync the receiver.
 fn unprotect_srtp_packet(
     recv_keys: &E2eSrtpKeys,
-    recv_roc: &mut RecvRocTracker,
-    recv_replay: &mut SrtpReplayWindow,
+    recv_streams: &mut SrtpRecvStreams,
     warp_mi_tag_len: usize,
     packet: &[u8],
 ) -> Option<(RtpHeader, Vec<u8>)> {
@@ -612,7 +687,7 @@ fn unprotect_srtp_packet(
     if without_tag.len() <= header_len {
         return None;
     }
-    let roc = recv_roc.estimate_roc(header.sequence_number);
+    let roc = recv_streams.estimate_roc(header.ssrc, header.sequence_number);
     if !verify_warp_mi_tag(
         &recv_keys.auth_key,
         without_tag,
@@ -622,12 +697,10 @@ fn unprotect_srtp_packet(
     ) {
         return None;
     }
-    let index = (u64::from(roc) << 16) | u64::from(header.sequence_number);
-    if !recv_replay.accept(index) {
+    // Authenticated: now it's safe to keep state for this stream and advance its counter.
+    if !recv_streams.accept(header.ssrc, header.sequence_number, roc) {
         return None;
     }
-    // Authenticated: now it's safe to advance the rollover counter.
-    recv_roc.commit_roc(roc, header.sequence_number);
     let cipher = &without_tag[header_len..];
     let plain = crypt_payload(recv_keys, header.ssrc, header.sequence_number, roc, cipher);
     Some((header, plain))
@@ -643,8 +716,7 @@ pub struct VideoPipeline {
     warp_mi_tag_len: usize,
     rtp: VideoRtpStream,
     send_roc: RocTracker,
-    recv_roc: RecvRocTracker,
-    recv_rtp_replay: SrtpReplayWindow,
+    recv_streams: SrtpRecvStreams,
     depacketizer: H264Depacketizer,
     pkt_scratch: Vec<Vec<u8>>,
     srtcp: SrtcpSender,
@@ -687,8 +759,7 @@ impl VideoPipeline {
             warp_mi_tag_len: p.warp_mi_tag_len,
             rtp: VideoRtpStream::new(p.ssrc, p.ts_stride)?,
             send_roc: RocTracker::default(),
-            recv_roc: RecvRocTracker::default(),
-            recv_rtp_replay: SrtpReplayWindow::default(),
+            recv_streams: SrtpRecvStreams::default(),
             depacketizer: H264Depacketizer::default(),
             pkt_scratch: Vec::new(),
             srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, true)?,
@@ -729,8 +800,7 @@ impl VideoPipeline {
             return false;
         };
         self.recv_keys = keys;
-        self.recv_roc = RecvRocTracker::default();
-        self.recv_rtp_replay = SrtpReplayWindow::default();
+        self.recv_streams = SrtpRecvStreams::default();
         self.depacketizer.reset();
         true
     }
@@ -819,17 +889,43 @@ impl VideoPipeline {
         (!completed.is_empty()).then_some(completed)
     }
 
+    /// Take over the receive state from before there was a video plane, so its counters carry on.
+    pub(crate) fn adopt_recv_state(&mut self, media: &mut MediaPipeline) {
+        self.recv_streams = std::mem::take(&mut media.video_recv_streams);
+    }
+
+    /// Decrypt a video packet without rebuilding the picture, for the voice it carries.
+    pub(crate) fn unprotect_without_picture(&mut self, packet: &[u8]) -> Option<(RtpHeader, Vec<u8>)> {
+        unprotect_srtp_packet(
+            &self.recv_keys,
+            &mut self.recv_streams,
+            self.warp_mi_tag_len,
+            packet,
+        )
+    }
+
     pub(crate) fn unprotect_video_packet(
         &mut self,
         packet: &[u8],
     ) -> Option<(RtpHeader, Vec<Vec<u8>>)> {
-        let (header, payload) = unprotect_srtp_packet(
+        self.unprotect_video_packet_split(packet)
+            .map(|(header, completed, _)| (header, completed))
+    }
+
+    /// [`Self::unprotect_video_packet`], also handing back the voice packet it carried. Only the
+    /// video part goes to the depacketizer: the voice would be read as part of the picture.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn unprotect_video_packet_split(
+        &mut self,
+        packet: &[u8],
+    ) -> Option<(RtpHeader, Vec<Vec<u8>>, Option<Vec<u8>>)> {
+        let (header, mut payload) = unprotect_srtp_packet(
             &self.recv_keys,
-            &mut self.recv_roc,
-            &mut self.recv_rtp_replay,
+            &mut self.recv_streams,
             self.warp_mi_tag_len,
             packet,
         )?;
+        let audio = super::rtp::split_whatsapp_audio_piggyback(packet, &mut payload);
         let first = self.depacketizer.push(
             header.sequence_number,
             header.timestamp,
@@ -843,7 +939,7 @@ impl VideoPipeline {
         while let Some(au) = self.depacketizer.pop_ready() {
             completed.push(au);
         }
-        Some((header, completed))
+        Some((header, completed, audio))
     }
 }
 

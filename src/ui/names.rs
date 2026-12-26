@@ -197,7 +197,7 @@ impl App {
             return;
         };
         let chat = self.open.clone().unwrap_or_default();
-        self.viewer = Some(msgops::Viewer { chat, items: vec![(format!("avatar:{jid}"), Some(path))], idx: 0, zoom: 1.0, pan: Vec2::ZERO, opened: ctx.input(|i| i.time), rot: 0 });
+        self.viewer = Some(msgops::Viewer { chat, items: vec![(format!("avatar:{jid}"), Some(path))], idx: 0, zoom: 1.0, pan: Vec2::ZERO, from: ctx.pointer_latest_pos().map(|p| egui::Rect::from_center_size(p, Vec2::splat(90.0))), grow: Spring::new(0.0), at: 0.0, closing: false, rot: 0 });
         let _ = self.cmd.send(Cmd::FullAvatar(jid.to_string()));
     }
 

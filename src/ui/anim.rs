@@ -13,7 +13,7 @@ pub(super) enum Anim {
     Loading,
     /// not animated (or failed): draw the normal still texture
     Still,
-    Frames { frames: Vec<(TextureHandle, f32)>, total: f32, used: Instant },
+    Frames { frames: Vec<(TextureHandle, f32)>, total: f32, used: Moment },
 }
 
 type Inbox = Arc<Mutex<Vec<(String, Option<Vec<(egui::ColorImage, f32)>>)>>>;
@@ -62,7 +62,7 @@ pub(super) struct GifPlayer {
     player: crate::player::VideoPlayer,
     tex: Option<TextureHandle>,
     seq: u64,
-    drawn: Instant,
+    drawn: Moment,
 }
 
 impl App {
@@ -78,7 +78,7 @@ impl App {
                 Some(fr) => {
                     let total = fr.iter().map(|f| f.1).sum::<f32>().max(0.05);
                     let frames = fr.into_iter().enumerate().map(|(i, (img, d))| (ctx.load_texture(format!("{k}#{i}"), img, egui::TextureOptions::LINEAR), d)).collect();
-                    Anim::Frames { frames, total, used: Instant::now() }
+                    Anim::Frames { frames, total, used: Moment::now() }
                 }
                 None => Anim::Still,
             };
@@ -86,7 +86,7 @@ impl App {
         }
         match self.anims.get_mut(key) {
             Some(Anim::Frames { frames, total, used }) => {
-                *used = Instant::now();
+                *used = Moment::now();
                 let t = (ctx.input(|i| i.time) as f32) % *total;
                 let mut acc = 0.0;
                 let mut pick = 0;
@@ -127,7 +127,7 @@ impl App {
         // drop anything not shown for a while, then the oldest if still too many
         self.anims.retain(|_, a| !matches!(a, Anim::Frames { used, .. } if used.elapsed() > Duration::from_secs(30)));
         if n >= MAX_ANIMS
-            && let Some(old) = self.anims.iter().filter_map(|(k, a)| if let Anim::Frames { used, .. } = a { Some((k.clone(), *used)) } else { None }).min_by_key(|x| x.1).map(|x| x.0)
+            && let Some(old) = self.anims.iter().filter_map(|(k, a)| if let Anim::Frames { used, .. } = a { Some((k.clone(), *used)) } else { None }).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|x| x.0)
         {
             self.anims.remove(&old);
         }
@@ -147,10 +147,10 @@ impl App {
             let c2 = ctx.clone();
             let p = crate::player::VideoPlayer::open(PathBuf::from(path), 0.0, Arc::new(move || c2.request_repaint())).ok()?;
             p.set_muted(true);
-            self.gif_players.insert(id.to_string(), GifPlayer { player: p, tex: None, seq: 0, drawn: Instant::now() });
+            self.gif_players.insert(id.to_string(), GifPlayer { player: p, tex: None, seq: 0, drawn: Moment::now() });
         }
         let g = self.gif_players.get_mut(id)?;
-        g.drawn = Instant::now();
+        g.drawn = Moment::now();
         if let Some(f) = g.player.take_frame(g.seq) {
             g.seq = f.seq;
             let img = egui::ColorImage::from_rgba_unmultiplied([f.w, f.h], &f.px);

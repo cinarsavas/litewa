@@ -1,8 +1,12 @@
 //! MLow ENTROPY ENCODER: the exact inverse of the byte-exact decoder. Given the analyzed
 //! `SmplFrameParams`, it reproduces the same range-coder symbol stream the decoder consumes, against
-//! the same config=0 runtime tables in the same field order. Targets the active config=0 path
-//! (0x50 frames), p3=4, p4=1. Internal frames are voiced (LTP pitch block) or unvoiced (gains
-//! block) per the analysis.
+//! the same config=0 runtime tables in the same field order. Targets config=0, 16 kHz, 60 ms, mono,
+//! no DTX, p3=4. The TOC's activity bits follow the SILK VAD, as the reference encoder's do: speech
+//! is `0x50`, a packet kept active only by the DTX hangover is `0x12`, and a settled noise floor is
+//! coded inactive as `0x10`. An inactive frame omits the LSF voicing selector and interpolation
+//! index and uses the BACKGROUND_NOISE pulse geometry (`p4 = 0`, half the pulse capacity); an
+//! active one carries both symbols with `p4 = 1`. Internal frames are voiced (LTP pitch block) or
+//! unvoiced (gains block) per the analysis, and an inactive frame is always unvoiced.
 
 use super::analysis::{SmplEncoderState, smpl_analyze_frame_st};
 use super::params::{
@@ -14,7 +18,7 @@ use super::smpl_decode::{SmplLsfState, SmplTables, load_smpl_tables};
 use super::smpl_mem::{SmplMem, load_smpl_mem};
 use super::smpl_pulse::mem8_static;
 
-const SMPL_ENCODE_BUF_BYTES: usize = 512;
+pub(crate) const SMPL_ENCODE_BUF_BYTES: usize = 512;
 const OPUS_FRAME_SAMPS: usize = 960; // 60 ms @ 16 kHz
 
 /// Why an MLow encode call failed. A consumer branches on this rather than parsing a string:
@@ -31,9 +35,11 @@ pub enum MlowError {
     BufferOverflow,
 }
 
-/// Stateful pure-Rust MLow encoder: 60 ms PCM (960 f32 @16 kHz, ~[-1,1]) -> a wire MLow frame the
-/// WhatsApp peer decodes. Emits active config=0 (`0x50`) frames, choosing voiced (LTP) or unvoiced
-/// per internal frame via analysis-by-synthesis.
+/// Stateful pure-Rust MLow encoder for 60 ms mono PCM frames at 16 kHz.
+/// Accepts normalized `f32` samples through [`Self::encode`] or [`Self::encode_into`],
+/// and signed 16-bit samples through [`Self::encode_i16_into`]. Emits config=0 wire frames whose
+/// TOC is `0x50` for speech, `0x12` through the DTX hangover and `0x10` for background noise coded
+/// inactive, choosing voiced or unvoiced per internal frame via analysis-by-synthesis.
 pub struct MlowEncoder {
     state: SmplEncoderState,
     clean: Vec<f32>,
@@ -83,17 +89,56 @@ impl MlowEncoder {
             pcm.iter()
                 .map(|&s| if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) }),
         );
-        let fp = smpl_analyze_frame_st(&mut self.state, &self.clean);
+        self.encode_clean(None, output)
+    }
+
+    /// Encode exactly 960 signed 16-bit mono samples at 16 kHz.
+    ///
+    /// Normalizes each sample as `sample as f32 / 32768.0` in encoder-owned scratch.
+    /// VAD reads the original samples, avoiding an exact but redundant conversion back to i16.
+    /// Success replaces `output`, reusing its capacity and removing any previous tail.
+    /// An error leaves `output` unchanged. A frame-length error also leaves codec state
+    /// unchanged; a range-buffer overflow advances analysis state as in [`Self::encode_into`].
+    /// Successive calls carry analysis history until [`Self::reset`].
+    pub fn encode_i16_into(&mut self, pcm: &[i16], output: &mut Vec<u8>) -> Result<(), MlowError> {
+        if pcm.len() != OPUS_FRAME_SAMPS {
+            return Err(MlowError::FrameLength {
+                expected: OPUS_FRAME_SAMPS,
+                got: pcm.len(),
+            });
+        }
+        self.clean.clear();
+        self.clean.extend(pcm.iter().map(|&s| s as f32 / 32768.0));
+        self.encode_clean(Some(pcm), output)
+    }
+
+    /// Consume exactly one frame of normalized PCM already staged in `self.clean`.
+    /// Both input APIs validate and fill that scratch before entering here.
+    /// Analysis advances before entropy encoding, so an encoding error does not
+    /// roll back history, although the caller's output remains unchanged.
+    fn encode_clean(
+        &mut self,
+        original_pcm: Option<&[i16]>,
+        output: &mut Vec<u8>,
+    ) -> Result<(), MlowError> {
+        let fp = smpl_analyze_frame_st(&mut self.state, &self.clean, original_pcm);
         encode_smpl_frame_into(&fp, &mut self.range, output)
     }
 }
 
-fn encode_smpl_frame_into(
+pub(crate) fn encode_smpl_frame_into(
     fp: &SmplFrameParams,
     enc: &mut RangeEncoder,
     output: &mut Vec<u8>,
 ) -> Result<(), MlowError> {
-    let (p2, p3, p4) = (320i32, 4i32, 1i32);
+    // `p4 + s1` is the frame type the pulse geometry is indexed by: 0 BACKGROUND_NOISE,
+    // 1 UNVOICED, 2 VOICED, the same row `smpl_perc` caps the pulse budget with
+    // (`SMPL_MAX_PULSES_PER_FRAME`). So it is the packet's activity flag, not a constant: a frame
+    // coded inactive has half the pulse capacity (80 against 160), and `decode_smpl_pulses` reads
+    // it as `i32::from(coded_as_active_voice)`. Writing 1 here for an inactive frame encodes the
+    // splits under a geometry the reader does not use, and the body ends in the wrong place.
+    let (p2, p3) = (320i32, 4i32);
+    let p4 = i32::from(fp.coded_as_active_voice);
     let p6 = fp.config as i32;
     let tbl = load_smpl_tables();
     let mem = load_smpl_mem();
@@ -102,7 +147,15 @@ fn encode_smpl_frame_into(
     let mut st = SmplLsfState::default();
     for f in 0..3 {
         let ip = &fp.internal[f];
-        encode_smpl_lsf(enc, tbl, &mut st, fp.config, f, &ip.lsf);
+        encode_smpl_lsf(
+            enc,
+            tbl,
+            &mut st,
+            fp.config,
+            f,
+            &ip.lsf,
+            fp.coded_as_active_voice,
+        );
         encode_smpl_pulses(enc, cc, p2, p3, p4, p6, ip.lsf.stage1, &ip.pulses);
         // Voiced internal frames emit a pitch block; unvoiced emit a gains block (never both).
         if ip.lsf.stage1 == 1 {
@@ -135,6 +188,10 @@ fn encode_smpl_frame_into(
 }
 
 /// Inverse of `decode_smpl_lsf`: mirror the selector/grid/16-residual/extra reads, mutating `st`.
+///
+/// The voicing selector and the interpolation index are on the wire only for a frame coded as
+/// active voice, exactly as `decode_smpl_lsf` gates its reads: writing them for an inactive frame
+/// would leave two symbols the reader never consumes and desync everything after.
 fn encode_smpl_lsf(
     enc: &mut RangeEncoder,
     t: &SmplTables,
@@ -142,7 +199,12 @@ fn encode_smpl_lsf(
     config: usize,
     intf: usize,
     lsf: &SmplLsfParams,
+    coded_as_active_voice: bool,
 ) {
+    debug_assert!(
+        coded_as_active_voice || (lsf.stage1 == 0 && lsf.extra == 0),
+        "an inactive frame is unvoiced with interpolation index 0 by definition"
+    );
     let sel = if intf == 0 {
         0
     } else if st.prev_stage1 != 0 {
@@ -151,7 +213,9 @@ fn encode_smpl_lsf(
         1
     };
     let stage1 = lsf.stage1;
-    enc.encode_cdf(stage1, &t.lsf_sel[sel]);
+    if coded_as_active_voice {
+        enc.encode_cdf(stage1, &t.lsf_sel[sel]);
+    }
 
     let enter_match = intf != 0;
     let m = enter_match && (stage1 == st.prev_stage1);
@@ -184,7 +248,9 @@ fn encode_smpl_lsf(
     for (k, c) in st2.iter().enumerate().take(16) {
         enc.encode_cdf(lsf.stage2[k], c);
     }
-    enc.encode_cdf(lsf.extra, &t.lsf_extra);
+    if coded_as_active_voice {
+        enc.encode_cdf(lsf.extra, &t.lsf_extra);
+    }
 }
 
 /// Inverse of `decode_smpl_pulses` (config=0 NB count, p3=4): re-derive the count interval and the
@@ -432,6 +498,93 @@ mod tests {
     use super::super::decoder::MlowDecoder;
     use super::*;
 
+    #[test]
+    fn i16_encoding_matches_normalized_pcm_with_reused_output() {
+        let mut normalized = MlowEncoder::new();
+        let mut integer = MlowEncoder::new();
+        let mut output = vec![0xaa; 2048];
+        let mut expected = Vec::new();
+        for frame in 0..72 {
+            if frame == 68 {
+                normalized.reset();
+                integer.reset();
+            }
+            let pcm: Vec<i16> = (0..OPUS_FRAME_SAMPS)
+                .map(|i| (frame * OPUS_FRAME_SAMPS + i) as i16)
+                .collect();
+            let floats: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
+            normalized.encode_into(&floats, &mut expected).unwrap();
+            integer.encode_i16_into(&pcm, &mut output).unwrap();
+            assert_eq!(output, expected, "frame {frame}");
+            assert_eq!(integer.clean, floats);
+            let before = output.clone();
+            assert!(matches!(
+                integer.encode_i16_into(&pcm[..959], &mut output),
+                Err(MlowError::FrameLength { got: 959, .. })
+            ));
+            assert_eq!(output, before);
+            output.resize(2048, 0xaa);
+        }
+    }
+
+    #[test]
+    fn alternating_input_apis_preserves_vad_and_encoder_state() {
+        let mut reference = MlowEncoder::new();
+        let mut mixed = MlowEncoder::new();
+        let mut expected = Vec::new();
+        let mut output = Vec::new();
+        for frame in 0..96 {
+            if frame == 48 {
+                reference.reset();
+                mixed.reset();
+            }
+            let pcm: Vec<i16> = (0..OPUS_FRAME_SAMPS)
+                .map(|i| {
+                    if frame % 11 < 3 {
+                        0
+                    } else {
+                        (frame * OPUS_FRAME_SAMPS + i) as i16
+                    }
+                })
+                .collect();
+            let normalized: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
+            reference.encode_into(&normalized, &mut expected).unwrap();
+            if frame % 2 == 0 {
+                mixed.encode_i16_into(&pcm, &mut output).unwrap();
+            } else {
+                mixed.encode_into(&normalized, &mut output).unwrap();
+            }
+            assert_eq!(output, expected, "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn i16_long_stream_matches_float_encoding() {
+        let mut normalized = MlowEncoder::new();
+        let mut integer = MlowEncoder::new();
+        let mut decoder = MlowDecoder::new();
+        let mut output = Vec::new();
+        let mut expected = Vec::new();
+        for frame in 0..2048 {
+            let pcm: Vec<i16> = (0..OPUS_FRAME_SAMPS)
+                .map(|i| {
+                    if frame % 97 < 5 {
+                        0
+                    } else {
+                        (((frame * OPUS_FRAME_SAMPS + i) as f32 * 0.07).sin() * 10000.0) as i16
+                    }
+                })
+                .collect();
+            let floats: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
+            normalized.encode_into(&floats, &mut expected).unwrap();
+            integer.encode_i16_into(&pcm, &mut output).unwrap();
+            assert_eq!(output, expected, "frame {frame}");
+            let decoded = decoder.decode(&output);
+            assert_eq!(decoded.len(), OPUS_FRAME_SAMPS);
+            assert!(decoded.iter().all(|s| s.is_finite()));
+        }
+    }
+
     // Isolated voiced pitch-block round-trip: encode the gains + the estimator contour
     // (`blockseg_idx`/`laginds`) then decode them back; the decoder's `block_lags` must equal the
     // encoded `laginds`, proving the wire encode is the inverse of `decode_smpl_pitch`.
@@ -453,9 +606,7 @@ mod tests {
             };
             // subfr_counts > 0 so the filt_idx path fires (as in the real voiced encode).
             let subfr = [1i32; 4];
-            for sf in 0..4 {
-                pp.filt_idx[sf] = 0;
-            }
+            pp.filt_idx[..4].fill(0);
             let mut enc = RangeEncoder::new(64);
             let mut est = SmplLsfState {
                 prev_lag: -1,
@@ -613,15 +764,137 @@ mod tests {
         );
     }
 
-    // R9: the encoder is config-0 / no-DTX, so every emitted frame has the active MLOW TOC. Codec
-    // routing comes from negotiation, not from interpreting this byte.
+    // R9: the encoder is config-0 / no-DTX / 16 kHz / 60 ms / mono, so the only bits that vary are
+    // the two activity bits. Codec routing comes from negotiation, not from interpreting this byte.
     #[test]
-    fn encoder_emits_only_active_mlow_toc() {
+    fn encoder_emits_only_config_0_60ms_tocs() {
         let input = synth_input();
         for frame in encode_all(&mut MlowEncoder::new(), &input) {
             let toc = frame[0];
-            assert_eq!(toc, 0x50, "encoder emitted non-config-0 TOC 0x{toc:02x}");
+            assert!(
+                matches!(toc, 0x50 | 0x12 | 0x10),
+                "encoder emitted non-config-0 TOC 0x{toc:02x}"
+            );
+            let parsed = crate::voip::mlow::toc::parse_mlow_toc(toc);
+            assert!(!parsed.sid && !parsed.low_rate && !parsed.stereo && !parsed.std_opus);
+            assert_eq!((parsed.sample_rate, parsed.frame_ms), (16000, 60));
         }
+    }
+
+    /// 1 s of a speech-like tone, 3 s of a -60 dBFS comfort-noise floor, 1 s of tone again.
+    fn speech_silence_speech() -> Vec<f32> {
+        use std::f32::consts::PI;
+        let mut seed: u32 = 0x1234_5678;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 8_388_608.0 - 1.0
+        };
+        let tone = |i: usize| {
+            let t = i as f32 / 16000.0;
+            0.25 * (2.0 * PI * 150.0 * t).sin() + 0.05 * (2.0 * PI * 1700.0 * t).sin()
+        };
+        let mut sig: Vec<f32> = (0..16_000).map(tone).collect();
+        sig.extend((0..48_000).map(|_| 0.001 * noise()));
+        sig.extend((0..16_000).map(tone));
+        sig
+    }
+
+    /// The whole point of coding a frame inactive: a receiver can tell the sender's background noise
+    /// apart from its speech. The reference emits `0x10` over silence with DTX off, promoting to
+    /// `0x12` for the hangover packet after a talkspurt, and this encoder has to agree, because a
+    /// stream that claims active voice at a comfort-noise level for seconds on end is a shape no
+    /// real client produces.
+    #[test]
+    fn silence_is_coded_inactive_and_speech_is_not() {
+        let tocs: Vec<u8> = encode_all(&mut MlowEncoder::new(), &speech_silence_speech())
+            .iter()
+            .map(|f| f[0])
+            .collect();
+        let run = |from: usize, want: u8| tocs[from..].iter().take_while(|&&t| t == want).count();
+        assert!(
+            run(0, 0x50) >= 14,
+            "the whole first talkspurt is active voice: {tocs:02x?}"
+        );
+        let silence_at = 36;
+        assert!(
+            run(silence_at, 0x10) >= 25,
+            "a settled comfort-noise floor stays coded inactive: {tocs:02x?}"
+        );
+        let speech_again = tocs
+            .iter()
+            .rposition(|&t| t == 0x10)
+            .expect("the silence is coded inactive")
+            + 1;
+        assert!(
+            run(speech_again, 0x50) >= 14,
+            "speech after the silence is active voice again: {tocs:02x?}"
+        );
+        assert!(
+            tocs.contains(&0x12),
+            "the DTX hangover packet after a talkspurt keeps the frame coded active with the VAD bit \
+             clear: {tocs:02x?}"
+        );
+        // Pure digital silence from the first frame: no talkspurt to hang over from, so inactive
+        // almost immediately.
+        let zeros = vec![0.0f32; 960 * 20];
+        let z: Vec<u8> = encode_all(&mut MlowEncoder::new(), &zeros)
+            .iter()
+            .map(|f| f[0])
+            .collect();
+        assert!(
+            z[1..].iter().all(|&t| t == 0x10),
+            "digital silence is coded inactive: {z:02x?}"
+        );
+    }
+
+    /// An inactive frame leaves two LSF symbols off the wire, so a writer that still emits them (or
+    /// a reader that still consumes them) desyncs the range coder and poisons the cross-frame
+    /// predictor for every packet after it. The canary is the talkspurt AFTER the silence: it only
+    /// decodes at full level if nothing drifted through 44 inactive frames.
+    #[test]
+    fn inactive_frames_decode_without_desync() {
+        let frames = encode_all(&mut MlowEncoder::new(), &speech_silence_speech());
+        let mut dec = MlowDecoder::new();
+        let mut levels = Vec::with_capacity(frames.len());
+        let (mut decoded, mut concealed, mut off_point) = (0u32, 0u32, 0u32);
+        for f in &frames {
+            let pcm = dec.decode(f);
+            let r = dec.take_frame_report();
+            decoded += u32::from(r.decoded);
+            concealed += u32::from(r.concealed);
+            off_point += u32::from(r.off_point);
+            assert_eq!(pcm.len(), 960, "every frame fills its 60 ms slot");
+            assert!(pcm.iter().all(|s| s.is_finite()), "finite output");
+            let rms = (pcm.iter().map(|s| s * s).sum::<f32>() / pcm.len() as f32).sqrt();
+            levels.push(20.0 * (rms + 1e-12).log10());
+        }
+        assert_eq!(
+            (concealed, off_point),
+            (0, 0),
+            "our own bitstream must never be concealed or refused"
+        );
+        // `decoded` counts internal frames, three to a 60 ms packet.
+        assert_eq!(
+            decoded as usize,
+            frames.len() * 3,
+            "every internal frame carried coded audio"
+        );
+        let speech_before = levels[8];
+        let silence = levels[40];
+        let speech_after = levels[75];
+        assert!(
+            speech_before > -25.0 && speech_after > -25.0,
+            "both talkspurts decode at speech level: {speech_before:.1} then {speech_after:.1} dBFS"
+        );
+        assert!(
+            (speech_after - speech_before).abs() < 6.0,
+            "the talkspurt after 44 inactive frames must decode like the one before it \
+             ({speech_before:.1} vs {speech_after:.1} dBFS): a range-coder desync shows up here"
+        );
+        assert!(
+            silence < speech_before - 20.0,
+            "the inactive stretch stays a floor, not noise blown up by a desync ({silence:.1} dBFS)"
+        );
     }
 
     // Dev oracle: decode hex frames (MLOW_HEX) through `decode_smpl_pitch`, dumping each voiced
@@ -660,6 +933,7 @@ mod tests {
                     &mut lstate,
                     config,
                     f,
+                    true,
                 );
                 let pulses = super::super::smpl_pulse::decode_smpl_pulses(
                     &mut dec,
@@ -706,7 +980,9 @@ mod tests {
         let out = std::env::var("MLOW_OUT").expect("MLOW_OUT path");
         let bytes = std::fs::read(&mic).expect("read mic");
         let samples: Vec<i16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         let mut enc = MlowEncoder::new();
@@ -736,7 +1012,9 @@ mod tests {
         let out = std::env::var("MLOW_SELFDEC_OUT").expect("MLOW_SELFDEC_OUT path");
         let bytes = std::fs::read(&mic).expect("read mic");
         let samples: Vec<i16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
         let mut enc = MlowEncoder::new();

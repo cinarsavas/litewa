@@ -1,27 +1,235 @@
-//! Liquid glass on the GPU: a pane copies what's already drawn behind it and redraws it
-//! through a slab of glass with a rounded edge: the middle shows what's behind true (lightly
-//! frosted), the edge refracts what's just outside inwards with a little dispersion, the rim
-//! reflects the light around it, and the mouse pointer acts as a light that glints on it.
-//! Big panes copy the screen behind them; bubbles share one copy of the chat area per frame.
-//! If the GL path isn't available it falls back to the CPU approximation in `style.rs`.
+//! Liquid glass on the GPU. The optics, tone curve and material presets are those of
+//! rust-glass (https://github.com/MasterKPG/rust-glass, MIT, (c) 2026 Mohammad Amara), ported
+//! to OpenGL (see glass.frag) because LiteWA draws with egui + glow and rust-glass with wgpu.
+//!
+//! A pane copies what's already drawn behind it and redraws it through the glass. Bubbles share
+//! one copy of the chat background per frame. If the GL path isn't available, `style.rs` falls
+//! back to plain translucent panes.
 
 use eframe::egui_glow;
 use eframe::glow::{self, HasContext};
-use egui::{Color32, Rect};
+use egui::{Color32, Rect, Vec2};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use super::motion::Moment;
 
 pub(crate) static GL_BROKEN: AtomicBool = AtomicBool::new(false);
 
+/// Deepest mip level used for blurring.
+const MAX_LOD: i32 = 5;
+
+/// The optical parameters of glass; lengths in points. Presets are rust-glass's.
+#[derive(Clone, Copy)]
+pub(crate) struct Material {
+    /// how far the curved edge bends the backdrop towards the middle, and its width
+    pub refraction: f32,
+    pub depth: f32,
+    /// opposite bend in a thin ring right at the outline
+    pub outer: f32,
+    pub outer_depth: f32,
+    pub dispersion: f32,
+    pub blur: f32,
+    /// brightness that black / white behind the glass turn into, and the slope at the dark end
+    pub light_range: (f32, f32, f32),
+    pub dark_range: (f32, f32, f32),
+    pub saturation: f32,
+    pub rim: f32,
+    pub rim_width: f32,
+    pub dark_edge: f32,
+    pub inner_glow: f32,
+    pub inner_shadow: f32,
+    pub shadow: f32,
+    pub shadow_radius: f32,
+    pub shadow_y: f32,
+    pub shadow_hollow: f32,
+    /// how much the shadow takes the colour of the light that crossed the glass
+    pub shadow_tint: f32,
+    /// light from the surroundings gathered at the edge
+    pub light_spill: f32,
+    /// a raised shoulder further in (its bend and width), bending only sideways, and colours
+    /// that part along the outline: the drop that a held selection turns into
+    pub pinch: f32,
+    pub pinch_width: f32,
+    pub sideways: f32,
+    pub across: f32,
+}
+
+impl Material {
+    /// Bars, the message box, buttons: readable over anything.
+    pub const REGULAR: Material = Material {
+        refraction: 17.0,
+        depth: 13.0,
+        outer: 3.0,
+        outer_depth: 4.0,
+        dispersion: 0.10,
+        blur: 4.2,
+        light_range: (0.49, 0.992, 0.34),
+        dark_range: (0.114, 0.585, 0.92),
+        saturation: 1.12,
+        rim: 0.42,
+        rim_width: 0.8,
+        dark_edge: 0.74,
+        inner_glow: 0.4,
+        inner_shadow: 0.024,
+        shadow: 0.05,
+        shadow_radius: 9.0,
+        shadow_y: 5.0,
+        shadow_hollow: 0.0,
+        shadow_tint: 0.0,
+        light_spill: 0.10,
+        pinch: 0.0,
+        pinch_width: 20.0,
+        sideways: 0.0,
+        across: 0.0,
+    };
+    /// Side panels, menus, the picker: thicker glass that bends and blurs more.
+    pub const THICK: Material = Material {
+        refraction: 34.0,
+        depth: 26.0,
+        outer: 4.0,
+        outer_depth: 5.0,
+        blur: 11.0,
+        saturation: 1.2,
+        dark_range: (0.114, 0.44, 0.92),
+        shadow: 0.126,
+        shadow_radius: 24.0,
+        shadow_y: 7.0,
+        shadow_tint: 0.35,
+        ..Material::REGULAR
+    };
+    /// The selection that glides over a list: a clear lens.
+    pub const LENS: Material = Material {
+        refraction: 17.4,
+        depth: 7.4,
+        outer: 6.0,
+        outer_depth: 1.6,
+        dispersion: 0.06,
+        blur: 0.0,
+        light_range: (0.09, 1.0, 0.0),
+        dark_range: (0.083, 1.0, 0.0),
+        saturation: 1.0,
+        rim: 0.35,
+        rim_width: 0.75,
+        dark_edge: 0.8,
+        inner_glow: 0.14,
+        inner_shadow: 0.0,
+        shadow: 0.1,
+        shadow_radius: 8.3,
+        shadow_y: 7.7,
+        shadow_hollow: 1.0,
+        light_spill: 0.0,
+        ..Material::REGULAR
+    };
+    /// What a selection turns into while it travels or is held: a clear drop with coloured edges.
+    pub const BLOB: Material = Material {
+        refraction: 24.0,
+        depth: 8.0,
+        sideways: 1.0,
+        outer: 0.0,
+        outer_depth: 2.0,
+        pinch: 3.4,
+        pinch_width: 12.0,
+        dispersion: 0.8,
+        across: 1.0,
+        light_range: (0.0, 1.0, 0.0),
+        dark_range: (0.0, 1.0, 0.0),
+        saturation: 1.05,
+        rim: 0.55,
+        rim_width: 0.6,
+        dark_edge: 0.6,
+        inner_glow: 0.05,
+        inner_shadow: 0.067,
+        shadow: 0.067,
+        shadow_radius: 4.0,
+        shadow_y: 4.3,
+        shadow_hollow: 0.0,
+        ..Material::LENS
+    };
+
+    /// Part of the way from one kind of glass to another.
+    pub fn lerp(&self, o: &Material, t: f32) -> Material {
+        let l = |a: f32, b: f32| a + (b - a) * t;
+        let l3 = |a: (f32, f32, f32), b: (f32, f32, f32)| (l(a.0, b.0), l(a.1, b.1), l(a.2, b.2));
+        Material {
+            refraction: l(self.refraction, o.refraction),
+            depth: l(self.depth, o.depth),
+            outer: l(self.outer, o.outer),
+            outer_depth: l(self.outer_depth, o.outer_depth),
+            dispersion: l(self.dispersion, o.dispersion),
+            blur: l(self.blur, o.blur),
+            light_range: l3(self.light_range, o.light_range),
+            dark_range: l3(self.dark_range, o.dark_range),
+            saturation: l(self.saturation, o.saturation),
+            rim: l(self.rim, o.rim),
+            rim_width: l(self.rim_width, o.rim_width),
+            dark_edge: l(self.dark_edge, o.dark_edge),
+            inner_glow: l(self.inner_glow, o.inner_glow),
+            inner_shadow: l(self.inner_shadow, o.inner_shadow),
+            shadow: l(self.shadow, o.shadow),
+            shadow_radius: l(self.shadow_radius, o.shadow_radius),
+            shadow_y: l(self.shadow_y, o.shadow_y),
+            shadow_hollow: l(self.shadow_hollow, o.shadow_hollow),
+            shadow_tint: l(self.shadow_tint, o.shadow_tint),
+            light_spill: l(self.light_spill, o.light_spill),
+            pinch: l(self.pinch, o.pinch),
+            pinch_width: l(self.pinch_width, o.pinch_width),
+            sideways: l(self.sideways, o.sideways),
+            across: l(self.across, o.across),
+        }
+    }
+
+    /// The same look on an element `k` times as large.
+    pub fn scaled(mut self, k: f32) -> Material {
+        self.refraction *= k;
+        self.depth *= k;
+        self.outer *= k;
+        self.outer_depth *= k;
+        self.shadow_radius *= k;
+        self.shadow_y *= k;
+        self.pinch *= k;
+        self.pinch_width *= k;
+        self
+    }
+}
+
+/// One piece of glass.
+#[derive(Clone, Copy)]
+pub(crate) struct Pane {
+    pub rect: Rect,
+    /// tl, tr, br, bl
+    pub radii: [f32; 4],
+    pub material: Material,
+    /// unmultiplied rgb + strength
+    pub tint: [f32; 4],
+    pub dark: bool,
+    pub opacity: f32,
+    /// a second piece melted together with this one (its rect, its corners), and how far apart
+    /// they still pull at each other
+    pub mate: Option<(Rect, f32, f32)>,
+}
+
 struct Gl {
-    program: glow::Program,
+    glass: glow::Program,
+    plain: glow::Program,
     vao: glow::VertexArray,
-    tex: glow::Texture,
-    u: [Option<glow::UniformLocation>; 12],
+    u: HashMap<&'static str, glow::UniformLocation>,
+    u_plain: HashMap<&'static str, glow::UniformLocation>,
+    /// backdrop copies by (power of two) size, reused every frame
+    pool: HashMap<(i32, i32), glow::Texture>,
     /// the whole window, copied just before a style/theme change (cross-fade)
-    fade_tex: glow::Texture,
+    fade: glow::Texture,
     /// shared copy of the chat area, taken once per frame (bubbles sample it)
-    snap_tex: glow::Texture,
+    snap: Copied,
+}
+
+/// A copy of part of the framebuffer.
+#[derive(Clone, Copy)]
+struct Copied {
+    tex: glow::Texture,
+    size: (i32, i32),
+    /// left, bottom, width, height in framebuffer pixels
+    region: (i32, i32, i32, i32),
 }
 
 // The GL objects live on the render thread only.
@@ -30,156 +238,51 @@ unsafe impl Sync for GlCell {}
 unsafe impl Send for GlCell {}
 static GL: GlCell = GlCell(parking_lot::Mutex::new(None));
 
-#[derive(Clone, Copy)]
-pub(crate) struct Params {
-    pub radius: f32,
-    /// rgb + strength of the tint (unmultiplied)
-    pub tint: [f32; 4],
-    /// frost (blur) radius in points
-    pub blur: f32,
-    /// how far the rim bends the picture behind, in points
-    pub bend: f32,
-    /// where the light comes from (screen points); usually the mouse pointer
-    pub light: Option<egui::Pos2>,
-}
-
-/// The mouse pointer, as the light source for all glass this frame.
+/// The mouse pointer: it glints on the rim of nearby glass.
 pub(crate) static LIGHT: parking_lot::Mutex<Option<egui::Pos2>> = parking_lot::Mutex::new(None);
 
-pub(crate) fn light() -> Option<egui::Pos2> {
-    *LIGHT.lock()
+/// Last press on glass: (screen point, when). The glass lights up there.
+pub(crate) static PRESS: parking_lot::Mutex<Option<(egui::Pos2, Moment)>> = parking_lot::Mutex::new(None);
+
+const PRESS_SECS: f32 = 0.6;
+
+pub(crate) fn press_active() -> bool {
+    PRESS.lock().is_some_and(|(_, t)| t.elapsed().as_secs_f32() < PRESS_SECS)
 }
 
-/// Last click on glass: (screen point, when) — panes containing it ripple.
-pub(crate) static RIPPLE: parking_lot::Mutex<Option<(egui::Pos2, std::time::Instant)>> = parking_lot::Mutex::new(None);
-
-pub(crate) fn ripple_active() -> bool {
-    RIPPLE.lock().is_some_and(|(_, t)| t.elapsed().as_secs_f32() < 1.2)
-}
-
-/// Region of the last snapshot, in framebuffer px: (x0, y0, w, h).
-static SNAP: parking_lot::Mutex<Option<(i32, i32, i32, i32)>> = parking_lot::Mutex::new(None);
+/// Is there a chat snapshot this frame?
+static SNAP: AtomicBool = AtomicBool::new(false);
 
 const VS: &str = r#"
-#if NEW_SHADER_INTERFACE
-#define I in
-#define O out
-#else
-#define I attribute
-#define O varying
-#endif
-I vec2 a_pos;
-O vec2 v_uv;
+in vec2 a_pos;
+uniform vec2 u_screen;
+uniform vec4 u_quad;      // left, top, right, bottom in pixels, y down
+out vec2 v_px;
 void main() {
-    v_uv = a_pos * 0.5 + 0.5;
-    gl_Position = vec4(a_pos, 0.0, 1.0);
+    v_px = mix(u_quad.xy, u_quad.zw, a_pos * 0.5 + 0.5);
+    vec2 q = v_px / u_screen * 2.0 - 1.0;
+    gl_Position = vec4(q.x, -q.y, 0.0, 1.0);
 }
 "#;
 
-const FS: &str = r#"
+const PLAIN_FS: &str = r#"
 #ifdef GL_ES
 precision highp float;
 #endif
-#if NEW_SHADER_INTERFACE
-#define I in
-#define T texture
 out vec4 f_color;
-#else
-#define I varying
-#define T texture2D
-#define f_color gl_FragColor
-#endif
-I vec2 v_uv;
 uniform sampler2D u_tex;
-uniform vec2 u_size;      // pane size, px
-uniform vec2 u_off;       // pane origin inside the copied region, px (from bottom-left)
-uniform vec2 u_region;    // copied region size, px
-uniform float u_radius;
-uniform vec4 u_tint;
-uniform float u_blur;
-uniform float u_bend;
-uniform float u_lod;
-uniform vec2 u_light;     // light (the mouse) in pane px; far away = soft top-left light
-uniform float u_plain;    // > 0: just draw the copied picture with this opacity (cross-fades)
-uniform vec3 u_ripple;    // click ripple: centre in pane px (xy) and its age in seconds (z)
-
-float sdf(vec2 p, vec2 half_, float r) {
-    vec2 d = abs(p) - half_ + vec2(r);
-    return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
-}
-
-vec3 tap(vec2 px, float lod) {
-    vec2 uv = clamp(px / u_region, vec2(0.001), vec2(0.999));
-    return T(u_tex, uv, lod).rgb;
-}
-
+uniform vec2 u_screen;
+uniform float u_alpha;
 void main() {
-    vec2 p = v_uv * u_size;                  // px, origin bottom-left
-    if (u_plain > 0.0) {
-        f_color = vec4(tap(u_off + p, 0.0) * u_plain, u_plain);
-        return;
-    }
-    vec2 half_ = u_size * 0.5;
-    vec2 c = p - half_;
-    float r = min(u_radius, min(half_.x, half_.y));
-    float d = sdf(c, half_, r);
-    float alpha = clamp(0.5 - d, 0.0, 1.0);
-    if (alpha <= 0.0) discard;
-    vec2 n = normalize(vec2(sdf(c + vec2(1.0, 0.0), half_, r) - sdf(c - vec2(1.0, 0.0), half_, r),
-                            sdf(c + vec2(0.0, 1.0), half_, r) - sdf(c - vec2(0.0, 1.0), half_, r)) + 1e-5);
-    // A slab of glass with a rounded (convex) edge. Flat in the middle, so what's behind is
-    // seen true there; along the edge the surface curves away and refracts light from just
-    // outside the pane inwards: things approaching the edge bend into it before they reach it.
-    float band = clamp(min(half_.x, half_.y) * 0.55, 4.0, 30.0);
-    float k = clamp(1.0 + d / band, 0.0, 1.0);          // 0 inside .. 1 at the rim
-    float sag = 1.0 - sqrt(max(1.0 - k * k, 0.0));      // circular bevel profile
-    float disp = sag * u_bend;
-    float lod = u_lod + sag * 1.8;
-    vec2 base = u_off + p + n * disp;
-    // a click sends a ripple through the glass (it wobbles, then settles)
-    if (u_ripple.z < 1.2) {
-        vec2 rd = p - u_ripple.xy;
-        float dist = length(rd);
-        float front = u_ripple.z * 520.0;
-        float w = exp(-pow((dist - front) / 46.0, 2.0)) * exp(-u_ripple.z * 3.2);
-        base += normalize(rd + 1e-4) * sin((dist - front) * 0.11) * 7.0 * w;
-    }
-    // dispersion: red and blue separate a little where the bend is strongest
-    vec2 ca = n * sag * min(u_bend * 0.12, 2.5);
-    vec3 col = vec3(tap(base + ca, lod).r, tap(base, lod).g, tap(base - ca, lod).b);
-    // vibrancy: glass keeps (and slightly lifts) the colour of what's behind
-    float l = dot(col, vec3(0.299, 0.587, 0.114));
-    col = clamp(mix(vec3(l), col, 1.22), 0.0, 1.0);
-    col = mix(col, u_tint.rgb, u_tint.a);
-    // reflections: the rim picks up the light around the pane (a bright thing near the
-    // edge lights the edge up, in its own colour)
-    vec3 env = tap(u_off + p + n * (band * 1.2 + 6.0), u_lod + 3.5);
-    float envl = dot(env, vec3(0.299, 0.587, 0.114));
-    float fres = pow(k, 4.0);
-    float own = dot(col, vec3(0.299, 0.587, 0.114));
-    col += env * fres * (0.12 + envl * 0.35) * (1.0 - own * 0.7);
-    // specular: a light source (the mouse pointer, otherwise top-left) glints on the bevel
-    vec2 tl = u_light - p;
-    float near = 1.0 / (1.0 + dot(tl, tl) / (240.0 * 240.0));
-    vec2 ld = mix(normalize(vec2(-0.55, 0.85)), normalize(tl + 1e-4), near);
-    float facing = max(dot(n, ld), 0.0);
-    float spec = pow(facing, 3.0) * smoothstep(0.55, 1.0, k);
-    col += vec3(1.0) * spec * (0.20 + 0.30 * near) * (1.0 - own * 0.5);
-    // a faint glint on the opposite side (light leaving the glass)
-    col += vec3(1.0) * pow(max(dot(n, -ld), 0.0), 3.0) * smoothstep(0.75, 1.0, k) * 0.07;
-    // hairline at the very edge
-    col += vec3(1.0) * smoothstep(1.6, 0.0, abs(d + 1.0)) * 0.10 * (1.0 - own * 0.6);
-    f_color = vec4(clamp(col, 0.0, 1.0) * alpha, alpha);
+    f_color = vec4(texture(u_tex, gl_FragCoord.xy / u_screen).rgb * u_alpha, u_alpha);
 }
 "#;
 
-unsafe fn build(gl: &glow::Context) -> Result<Gl, String> {
+unsafe fn program(gl: &glow::Context, header: &str, fs: &str) -> Result<glow::Program, String> {
     unsafe {
-        let sv = egui_glow::ShaderVersion::get(gl);
-        let header = format!("{}#define NEW_SHADER_INTERFACE {}\n", sv.version_declaration(), sv.is_new_shader_interface() as i32);
         let program = gl.create_program()?;
         let mut shaders = vec![];
-        for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, FS)] {
+        for (kind, src) in [(glow::VERTEX_SHADER, VS), (glow::FRAGMENT_SHADER, fs)] {
             let s = gl.create_shader(kind)?;
             gl.shader_source(s, &format!("{header}{src}"));
             gl.compile_shader(s);
@@ -198,6 +301,36 @@ unsafe fn build(gl: &glow::Context) -> Result<Gl, String> {
             gl.detach_shader(program, s);
             gl.delete_shader(s);
         }
+        Ok(program)
+    }
+}
+
+unsafe fn texture(gl: &glow::Context, mips: bool) -> Result<glow::Texture, String> {
+    unsafe {
+        let t = gl.create_texture()?;
+        gl.bind_texture(glow::TEXTURE_2D, Some(t));
+        let min = if mips { glow::LINEAR_MIPMAP_NEAREST } else { glow::LINEAR };
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, min as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, if mips { MAX_LOD } else { 0 });
+        Ok(t)
+    }
+}
+
+unsafe fn build(gl: &glow::Context) -> Result<Gl, String> {
+    unsafe {
+        let sv = egui_glow::ShaderVersion::get(gl);
+        if !sv.is_new_shader_interface() {
+            return Err("the graphics driver only offers an old OpenGL".into());
+        }
+        let header = sv.version_declaration();
+        let glass = program(gl, header, include_str!("glass.frag"))?;
+        let plain = program(gl, header, PLAIN_FS)?;
+        let find = |p, names: &[&'static str]| names.iter().filter_map(|n| gl.get_uniform_location(p, n).map(|l| (*n, l))).collect::<HashMap<_, _>>();
+        let u = find(glass, &["u_tex", "u_screen", "u_quad", "u_tex_size", "u_region", "u_rect", "u_corner", "u_share", "u_tint", "u_m", "u_rect2", "u_corner2", "u_share2", "u_fuse"]);
+        let u_plain = find(plain, &["u_tex", "u_screen", "u_quad", "u_alpha"]);
         let vao = gl.create_vertex_array()?;
         gl.bind_vertex_array(Some(vao));
         let vbo = gl.create_buffer()?;
@@ -208,84 +341,123 @@ unsafe fn build(gl: &glow::Context) -> Result<Gl, String> {
         gl.enable_vertex_attrib_array(0);
         gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
         gl.bind_vertex_array(None);
-        let tex = gl.create_texture()?;
-        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-        let names = ["u_tex", "u_size", "u_off", "u_region", "u_radius", "u_tint", "u_blur", "u_bend", "u_lod", "u_light", "u_plain", "u_ripple"];
-        let mut u: [Option<glow::UniformLocation>; 12] = Default::default();
-        for (i, n) in names.iter().enumerate() {
-            u[i] = gl.get_uniform_location(program, n);
+        let snap = Copied { tex: texture(gl, true)?, size: (0, 0), region: (0, 0, 0, 0) };
+        let fade = texture(gl, false)?;
+        // The usual sizes right away (40 MB): making one takes longer than a frame, and the panes
+        // that scroll by need all of them sooner or later.
+        let mut pool = HashMap::new();
+        for w in [256, 512, 1024, 2048] {
+            for h in [64, 128, 256, 512, 1024] {
+                let t = texture(gl, true)?;
+                gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, w, h, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+                gl.generate_mipmap(glow::TEXTURE_2D);
+                pool.insert((w, h), t);
+            }
         }
-        let snap_tex = gl.create_texture()?;
-        gl.bind_texture(glow::TEXTURE_2D, Some(snap_tex));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-        let fade_tex = gl.create_texture()?;
-        gl.bind_texture(glow::TEXTURE_2D, Some(fade_tex));
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
-        Ok(Gl { program, vao, tex, u, snap_tex, fade_tex })
+        Ok(Gl { glass, plain, vao, u, u_plain, pool, fade, snap })
     }
 }
 
-fn ensure(gl: &glow::Context, guard: &mut Option<Gl>) -> bool {
+fn ensure<'a>(gl: &glow::Context, guard: &'a mut Option<Gl>) -> Option<&'a mut Gl> {
     if guard.is_none() {
+        if GL_BROKEN.load(Ordering::Relaxed) {
+            return None;
+        }
         match unsafe { build(gl) } {
             Ok(g) => *guard = Some(g),
             Err(e) => {
                 log::warn!("liquid glass disabled: {e}");
                 GL_BROKEN.store(true, Ordering::Relaxed);
-                return false;
+                return None;
             }
         }
     }
-    true
+    guard.as_mut()
 }
 
-/// A paint callback that draws liquid glass into `rect` (points), refracting a fresh copy of
-/// whatever is already drawn behind it. For a few big panes.
-pub(crate) fn shape(rect: Rect, p: Params) -> egui::Shape {
+/// Region (left, bottom, w, h) in framebuffer pixels of `r` (points), cut to the window.
+fn region_px(r: Rect, ppp: f32, screen: [u32; 2]) -> Option<(i32, i32, i32, i32)> {
+    let (sw, sh) = (screen[0] as i32, screen[1] as i32);
+    let x0 = ((r.left() * ppp).floor() as i32).clamp(0, sw);
+    let x1 = ((r.right() * ppp).ceil() as i32).clamp(0, sw);
+    let y0 = (sh - (r.bottom() * ppp).ceil() as i32).clamp(0, sh);
+    let y1 = (sh - (r.top() * ppp).floor() as i32).clamp(0, sh);
+    (x1 - x0 >= 2 && y1 - y0 >= 2).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Copies `region` into `tex` (allocated `size`, grown if `fresh`) and builds its blur levels.
+unsafe fn copy(gl: &glow::Context, tex: glow::Texture, size: (i32, i32), fresh: bool, region: (i32, i32, i32, i32)) {
+    unsafe {
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        if fresh {
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0, size.1, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+        }
+        let (x, y, w, h) = region;
+        gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, x, y, w, h);
+        gl.generate_mipmap(glow::TEXTURE_2D);
+    }
+}
+
+fn bucket(n: i32) -> i32 {
+    (n.max(32) as u32).next_power_of_two() as i32
+}
+
+/// A shape that draws `pane`. `snap`: refract this frame's `snapshot` if there is one, instead
+/// of a copy of its own.
+pub(crate) fn shape(pane: Pane, snap: bool) -> egui::Shape {
+    let m = &pane.material;
+    let grow = if m.shadow > 0.0 { m.shadow_radius * 1.4 + m.shadow_y } else { 0.0 } + 2.0;
+    let outer = pane.mate.map_or(pane.rect, |m| pane.rect.union(m.0)).expand(grow);
     let cb = egui_glow::CallbackFn::new(move |info, painter| {
-        let gl = painter.gl();
-        unsafe { draw(gl, &info, p, false) };
+        // the layer may be scaled or moved (popups unfolding): follow it
+        let k = info.viewport.width() / outer.width().max(0.001);
+        let to = |p: egui::Pos2| info.viewport.min + (p - outer.min) * k;
+        let mut pane = pane;
+        pane.rect = Rect::from_min_max(to(pane.rect.min), to(pane.rect.max));
+        pane.radii = pane.radii.map(|r| r * k);
+        pane.mate = pane.mate.map(|(r, c, f)| (Rect::from_min_max(to(r.min), to(r.max)), c * k, f * k));
+        unsafe { draw(painter.gl(), &info, &pane, grow * k, snap) };
     });
-    egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(cb) })
+    let callback: Arc<dyn std::any::Any + Send + Sync> = Arc::new(cb);
+    let mut made = MADE.lock();
+    if made.len() > 1500 {
+        made.retain(|_, (w, ..)| w.strong_count() > 0);
+    }
+    made.insert(Arc::as_ptr(&callback) as *const () as usize, (Arc::downgrade(&callback), pane, snap));
+    drop(made);
+    egui::Shape::Callback(egui::PaintCallback { rect: outer, callback })
 }
 
-/// Copies `rect` (what's drawn so far: the chat background) once; `shape_snap` panes on top
-/// of it then refract that copy, so many small glass shapes (bubbles) cost one copy in total.
+type Made = HashMap<usize, (std::sync::Weak<dyn std::any::Any + Send + Sync>, Pane, bool)>;
+/// The glass behind each paint callback, so finished shapes can still be faded.
+static MADE: std::sync::LazyLock<parking_lot::Mutex<Made>> = std::sync::LazyLock::new(Default::default);
+
+/// The glass of `cb` with its opacity times `k`, wherever the callback has been moved to.
+pub(crate) fn faded(cb: &egui::PaintCallback, k: f32) -> Option<egui::Shape> {
+    let (mut pane, snap) = {
+        let made = MADE.lock();
+        let (_, pane, snap) = made.get(&(Arc::as_ptr(&cb.callback) as *const () as usize))?;
+        (*pane, *snap)
+    };
+    pane.opacity *= k;
+    let egui::Shape::Callback(mut new) = shape(pane, snap) else { return None };
+    new.rect = cb.rect;
+    Some(egui::Shape::Callback(new))
+}
+
+/// Copies `rect` (what's drawn so far: the chat background) once, for all bubbles on top of it.
 pub(crate) fn snapshot(rect: Rect) -> egui::Shape {
     let cb = egui_glow::CallbackFn::new(move |info, painter| {
         let gl = painter.gl();
         let mut guard = GL.0.lock();
-        if !ensure(gl, &mut guard) {
-            return;
-        }
-        let g = guard.as_ref().unwrap();
-        let vp = info.viewport_in_pixels();
-        let [sw, sh] = info.screen_size_px;
-        let x0 = vp.left_px.max(0);
-        let y0 = vp.from_bottom_px.max(0);
-        let x1 = (vp.left_px + vp.width_px).min(sw as i32);
-        let y1 = (vp.from_bottom_px + vp.height_px).min(sh as i32);
-        if x1 - x0 < 2 || y1 - y0 < 2 {
-            *SNAP.lock() = None;
-            return;
-        }
-        unsafe {
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(g.snap_tex));
-            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA, x0, y0, x1 - x0, y1 - y0, 0);
-            gl.generate_mipmap(glow::TEXTURE_2D);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
-        }
-        *SNAP.lock() = Some((x0, y0, x1 - x0, y1 - y0));
+        let Some(g) = ensure(gl, &mut guard) else { return };
+        let Some(region) = region_px(rect, info.pixels_per_point, info.screen_size_px) else { return };
+        let size = (bucket(region.2), bucket(region.3));
+        unsafe { copy(gl, g.snap.tex, size, size != g.snap.size, region) };
+        g.snap.size = size;
+        g.snap.region = region;
+        SNAP.store(true, Ordering::Relaxed);
     });
     egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(cb) })
 }
@@ -293,80 +465,119 @@ pub(crate) fn snapshot(rect: Rect) -> egui::Shape {
 /// Forget last frame's snapshot (call at the start of each frame): glass bubbles drawn where
 /// no snapshot was taken (starred messages, …) then copy what's behind them themselves.
 pub(crate) fn reset_snapshot() {
-    *SNAP.lock() = None;
+    SNAP.store(false, Ordering::Relaxed);
 }
 
-/// Glass that refracts this frame's `snapshot` (no copy of its own, if there is one).
-pub(crate) fn shape_snap(rect: Rect, p: Params) -> egui::Shape {
-    let cb = egui_glow::CallbackFn::new(move |info, painter| {
-        let gl = painter.gl();
-        unsafe { draw(gl, &info, p, true) };
-    });
-    egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(cb) })
+/// rust-glass's continuous corners: (extent of the curve, exponent) for a corner `r` on `size`.
+fn corner(r: f32, size: Vec2) -> (Vec2, f32) {
+    let half = size.min_elem() * 0.5;
+    if r >= half - 0.5 {
+        // capsule: the curve reaches a little along the long side, near-squares stay circles
+        let k = ((size.max_elem() / size.min_elem().max(0.1)) - 1.0).clamp(0.0, 0.3) / 0.3;
+        let long = Vec2::splat(half * 1.16).min(size * 0.5);
+        return (Vec2::splat(half) * (1.0 - k) + long * k, egui::lerp(2.0..=2.18, k));
+    }
+    let want = r * 1.35;
+    let k = ((half - r).max(0.0) / (want - r).max(0.01)).clamp(0.0, 1.0);
+    (Vec2::splat(egui::lerp(r..=want, k).max(0.01)), egui::lerp(2.0..=2.83, k))
 }
 
-unsafe fn draw(gl: &glow::Context, info: &egui::PaintCallbackInfo, p: Params, snap: bool) {
-    unsafe {
-        let mut guard = GL.0.lock();
-        if !ensure(gl, &mut guard) {
-            return;
+unsafe fn draw(gl: &glow::Context, info: &egui::PaintCallbackInfo, pane: &Pane, grow: f32, snap: bool) {
+    let ppp = info.pixels_per_point;
+    let r = pane.rect;
+    let all = pane.mate.map_or(r, |x| r.union(x.0));
+    if !info.clip_rect.intersects(all.expand(grow)) || pane.opacity <= 0.003 || r.width() < 1.0 || r.height() < 1.0 {
+        return;
+    }
+    let mut guard = GL.0.lock();
+    let Some(g) = ensure(gl, &mut guard) else { return };
+    let m = &pane.material;
+    let back = if snap && SNAP.load(Ordering::Relaxed) {
+        g.snap
+    } else {
+        // what's behind, plus what the lens and the blur reach
+        let reach = m.outer + m.blur * 3.0 + 6.0;
+        let seen = all.intersect(info.clip_rect.expand(m.refraction + 2.0)).expand(reach);
+        let Some(region) = region_px(seen, ppp, info.screen_size_px) else { return };
+        let mut size = (bucket(region.2), bucket(region.3));
+        if !g.pool.contains_key(&size) && size.0 <= 2048 && size.1 <= 1024 {
+            // small ones share: one more texture costs more than a few unused pixels
+            size = (size.0.max(256), size.1.max(64));
         }
-        let g = guard.as_ref().unwrap();
-        let ppp = info.pixels_per_point;
-        let vp = info.viewport_in_pixels();
-        let [sw, sh] = info.screen_size_px;
-        gl.active_texture(glow::TEXTURE0);
-        let shared = if snap { *SNAP.lock() } else { None };
-        let (x0, y0, rw, rh) = if let Some(r) = shared {
-            gl.bind_texture(glow::TEXTURE_2D, Some(g.snap_tex));
-            r
-        } else {
-            // copy what's behind, plus a margin the lens and the reflections reach into
-            let margin = ((p.blur + p.bend + 36.0) * ppp + 4.0).ceil() as i32;
-            let x0 = (vp.left_px - margin).max(0);
-            let y0 = (vp.from_bottom_px - margin).max(0);
-            let x1 = (vp.left_px + vp.width_px + margin).min(sw as i32);
-            let y1 = (vp.from_bottom_px + vp.height_px + margin).min(sh as i32);
-            let (rw, rh) = (x1 - x0, y1 - y0);
-            if rw <= 0 || rh <= 0 {
-                return;
+        let (tex, fresh) = match g.pool.get(&size) {
+            Some(t) => (*t, false),
+            None => {
+                let Ok(t) = (unsafe { texture(gl, true) }) else { return };
+                g.pool.insert(size, t);
+                (t, true)
             }
-            gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
-            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA, x0, y0, rw, rh, 0);
-            // mipmaps = a cheap, smooth blur (sampled with a LOD bias)
-            gl.generate_mipmap(glow::TEXTURE_2D);
-            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
-            (x0, y0, rw, rh)
         };
-        gl.use_program(Some(g.program));
+        unsafe { copy(gl, tex, size, fresh, region) };
+        Copied { tex, size, region }
+    };
+    let [sw, sh] = info.screen_size_px.map(|v| v as f32);
+    let size = r.size() * ppp;
+    let biggest = pane.radii.iter().fold(0.0f32, |a, b| a.max(*b)) * ppp;
+    let (curve, power) = corner(biggest, size);
+    let share = pane.radii.map(|x| if biggest > 0.0 { (x * ppp / biggest).clamp(0.0, 1.0) } else { 0.0 });
+    // small glass: the curved edge must not reach past the middle
+    let fit = (r.width().min(r.height()) * 0.5 / m.depth.max(0.1)).min(1.0);
+    let (lo, hi, slope) = if pane.dark { m.dark_range } else { m.light_range };
+    let (press, glow) = match *PRESS.lock() {
+        Some((at, t)) if r.expand(4.0).contains(at) => {
+            let t = t.elapsed().as_secs_f32() / PRESS_SECS;
+            (at, if t < 1.0 { (t / 0.12).min(1.0) * (1.0 - t).powi(2) * 0.55 } else { 0.0 })
+        }
+        _ => (egui::Pos2::ZERO, 0.0),
+    };
+    let light = *LIGHT.lock();
+    let at = light.unwrap_or_default();
+    #[rustfmt::skip]
+    let mat: [f32; 36] = [
+        m.refraction * fit * ppp, m.depth * fit * ppp, m.outer * fit * ppp, m.outer_depth * fit * ppp,
+        m.dispersion, m.blur * ppp, pane.opacity, m.saturation,
+        lo, hi, slope, pane.dark as i32 as f32,
+        m.rim, m.rim_width * ppp, m.dark_edge, m.inner_glow,
+        m.shadow, (m.shadow_radius * ppp).max(0.1), m.shadow_y * ppp, m.shadow_hollow,
+        press.x * ppp, press.y * ppp, glow, 90.0 * ppp,
+        at.x * ppp, at.y * ppp, light.is_some() as i32 as f32, m.inner_shadow,
+        m.pinch * fit * ppp, m.pinch_width * fit * ppp, m.sideways, m.across,
+        m.shadow_tint, m.light_spill, 0.0, 0.0,
+    ];
+    let q = all.expand(grow);
+    let c = r.center();
+    unsafe {
+        gl.active_texture(glow::TEXTURE0);
+        gl.bind_texture(glow::TEXTURE_2D, Some(back.tex));
+        gl.viewport(0, 0, sw as i32, sh as i32);
+        gl.use_program(Some(g.glass));
         gl.bind_vertex_array(Some(g.vao));
         gl.disable(glow::CULL_FACE);
         gl.enable(glow::BLEND);
         gl.blend_func_separate(glow::ONE, glow::ONE_MINUS_SRC_ALPHA, glow::ONE_MINUS_DST_ALPHA, glow::ONE);
         let u = &g.u;
-        gl.uniform_1_i32(u[0].as_ref(), 0);
-        gl.uniform_2_f32(u[1].as_ref(), vp.width_px as f32, vp.height_px as f32);
-        gl.uniform_2_f32(u[2].as_ref(), (vp.left_px - x0) as f32, (vp.from_bottom_px - y0) as f32);
-        gl.uniform_2_f32(u[3].as_ref(), rw as f32, rh as f32);
-        gl.uniform_1_f32(u[4].as_ref(), p.radius * ppp);
-        gl.uniform_4_f32(u[5].as_ref(), p.tint[0], p.tint[1], p.tint[2], p.tint[3]);
-        gl.uniform_1_f32(u[6].as_ref(), p.blur * ppp);
-        gl.uniform_1_f32(u[7].as_ref(), p.bend * ppp);
-        gl.uniform_1_f32(u[8].as_ref(), if p.blur > 0.5 { (p.blur * ppp / 2.0).max(1.0).log2() } else { 0.0 });
-        let r = info.viewport;
-        let (lx, ly) = match p.light {
-            Some(l) => ((l.x - r.left()) * ppp, (r.bottom() - l.y) * ppp),
-            None => (-1.0e5, 1.0e5),
-        };
-        gl.uniform_2_f32(u[9].as_ref(), lx, ly);
-        gl.uniform_1_f32(u[10].as_ref(), 0.0);
-        let rip = *RIPPLE.lock();
-        match rip {
-            Some((at, t)) if r.expand(4.0).contains(at) && !snap => {
-                gl.uniform_3_f32(u[11].as_ref(), (at.x - r.left()) * ppp, (r.bottom() - at.y) * ppp, t.elapsed().as_secs_f32());
-            }
-            _ => gl.uniform_3_f32(u[11].as_ref(), 0.0, 0.0, 99.0),
+        let v4 = |n: &str, v: [f32; 4]| gl.uniform_4_f32(u.get(n), v[0], v[1], v[2], v[3]);
+        gl.uniform_1_i32(u.get("u_tex"), 0);
+        gl.uniform_2_f32(u.get("u_screen"), sw, sh);
+        gl.uniform_2_f32(u.get("u_tex_size"), back.size.0 as f32, back.size.1 as f32);
+        v4("u_quad", [q.left() * ppp, q.top() * ppp, q.right() * ppp, q.bottom() * ppp]);
+        let b = back.region;
+        v4("u_region", [b.0 as f32, b.1 as f32, b.2 as f32, b.3 as f32]);
+        v4("u_rect", [c.x * ppp, c.y * ppp, size.x * 0.5, size.y * 0.5]);
+        v4("u_corner", [curve.x, curve.y, power, ppp]);
+        v4("u_share", share);
+        v4("u_tint", pane.tint);
+        let mut fuse = -1.0;
+        if let Some((r2, c2, f)) = pane.mate {
+            let (c, size) = (r2.center(), r2.size() * ppp);
+            let (curve, power) = corner(c2.min(r2.width().min(r2.height()) / 2.0) * ppp, size);
+            v4("u_rect2", [c.x * ppp, c.y * ppp, size.x * 0.5, size.y * 0.5]);
+            v4("u_corner2", [curve.x, curve.y, power, ppp]);
+            v4("u_share2", [1.0; 4]);
+            fuse = (f * ppp).max(0.0);
         }
+        gl.uniform_1_f32(u.get("u_fuse"), fuse);
+        gl.uniform_4_f32_slice(u.get("u_m"), &mat);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         gl.bind_vertex_array(None);
     }
@@ -377,22 +588,19 @@ pub(crate) fn capture(rect: Rect) -> egui::Shape {
     let cb = egui_glow::CallbackFn::new(move |info, painter| {
         let gl = painter.gl();
         let mut guard = GL.0.lock();
-        if !ensure(gl, &mut guard) {
-            return;
-        }
-        let g = guard.as_ref().unwrap();
+        let Some(g) = ensure(gl, &mut guard) else { return };
         let [sw, sh] = info.screen_size_px;
         unsafe {
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(g.fade_tex));
-            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA, 0, 0, sw as i32, sh as i32, 0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(g.fade));
+            gl.copy_tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8, 0, 0, sw as i32, sh as i32, 0);
         }
-        *FADE_SIZE.lock() = Some((sw as i32, sh as i32));
+        CAPTURED.store(true, Ordering::Relaxed);
     });
     egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(cb) })
 }
 
-static FADE_SIZE: parking_lot::Mutex<Option<(i32, i32)>> = parking_lot::Mutex::new(None);
+static CAPTURED: AtomicBool = AtomicBool::new(false);
 
 /// Draws the captured window over everything with `alpha` (fading out = cross-fade).
 pub(crate) fn fade_overlay(rect: Rect, alpha: f32) -> egui::Shape {
@@ -400,31 +608,36 @@ pub(crate) fn fade_overlay(rect: Rect, alpha: f32) -> egui::Shape {
         let gl = painter.gl();
         let guard = GL.0.lock();
         let Some(g) = guard.as_ref() else { return };
-        let Some((fw, fh)) = *FADE_SIZE.lock() else { return };
-        let vp = info.viewport_in_pixels();
+        if !CAPTURED.load(Ordering::Relaxed) {
+            return;
+        }
+        let [sw, sh] = info.screen_size_px.map(|v| v as f32);
         unsafe {
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(g.fade_tex));
-            gl.use_program(Some(g.program));
+            gl.bind_texture(glow::TEXTURE_2D, Some(g.fade));
+            gl.viewport(0, 0, sw as i32, sh as i32);
+            gl.use_program(Some(g.plain));
             gl.bind_vertex_array(Some(g.vao));
             gl.disable(glow::CULL_FACE);
             gl.enable(glow::BLEND);
             gl.blend_func_separate(glow::ONE, glow::ONE_MINUS_SRC_ALPHA, glow::ONE_MINUS_DST_ALPHA, glow::ONE);
-            let u = &g.u;
-            gl.uniform_1_i32(u[0].as_ref(), 0);
-            gl.uniform_2_f32(u[1].as_ref(), vp.width_px as f32, vp.height_px as f32);
-            gl.uniform_2_f32(u[2].as_ref(), vp.left_px as f32, vp.from_bottom_px as f32);
-            gl.uniform_2_f32(u[3].as_ref(), fw as f32, fh as f32);
-            gl.uniform_1_f32(u[10].as_ref(), alpha.clamp(0.0, 1.0));
+            let u = &g.u_plain;
+            gl.uniform_1_i32(u.get("u_tex"), 0);
+            gl.uniform_2_f32(u.get("u_screen"), sw, sh);
+            gl.uniform_4_f32(u.get("u_quad"), 0.0, 0.0, sw, sh);
+            gl.uniform_1_f32(u.get("u_alpha"), alpha.clamp(0.0, 1.0));
             gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-            gl.uniform_1_f32(u[10].as_ref(), 0.0);
             gl.bind_vertex_array(None);
         }
     });
     egui::Shape::Callback(egui::PaintCallback { rect, callback: Arc::new(cb) })
 }
 
+/// Tint for a palette colour. The glass already makes text readable by itself, so near-gray
+/// palette colours only tint lightly; real colours (your own bubbles) stay strong.
 pub(crate) fn tint_of(c: Color32) -> [f32; 4] {
-    let [r, g, b, a] = c.to_srgba_unmultiplied();
-    [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, a as f32 / 255.0]
+    let [r, g, b, a] = c.to_srgba_unmultiplied().map(|v| v as f32 / 255.0);
+    let chroma = r.max(g).max(b) - r.min(g).min(b);
+    let k = 0.4 + 0.6 * (chroma / 0.35).clamp(0.0, 1.0);
+    [r, g, b, a * k]
 }

@@ -11,6 +11,10 @@ pub(crate) enum Confirm {
     Block(String, String),
     RemoveMember(String, String, String),
     RemovePack(i64, String),
+    /// ring everyone in a group: jid, name, video
+    GroupCall(String, String, bool),
+    /// download what voice transcription needs
+    GetTranscriber,
 }
 
 #[derive(Default)]
@@ -44,7 +48,10 @@ impl App {
             Confirm::Block(_, n) => (format!("Block {n}?"), "Blocked contacts can't call you or send you messages.".to_string(), "Block"),
             Confirm::RemoveMember(_, _, n) => (format!("Remove {n}?"), "They'll be removed from the group.".to_string(), "Remove"),
             Confirm::RemovePack(_, n) => (format!("Remove \"{n}\"?"), "The sticker pack is removed from LiteWA.".to_string(), "Remove"),
+            Confirm::GroupCall(_, n, v) => (format!("{} \"{n}\"?", if *v { "Video call" } else { "Call" }), "This rings everyone in the group.".to_string(), "Call"),
+            Confirm::GetTranscriber => ("Turn voice messages into text?".to_string(), "LiteWA downloads a speech recognizer once (200 MB, from GitHub and Hugging Face). It runs on this PC: your voice messages aren't sent anywhere.".to_string(), "Download"),
         };
+        let harmless = matches!(c, Confirm::GroupCall(..) | Confirm::GetTranscriber);
         let mut result = None;
         modal(ctx, "confirm", 380.0, |ui| {
             ui.label(RichText::new(&title).font(bold(17.0)).color(TEXT()));
@@ -53,7 +60,7 @@ impl App {
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(DANGER())).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(ok).color(Color32::WHITE)).fill(if harmless { ACCENT() } else { DANGER() })).clicked() {
                         result = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -81,6 +88,10 @@ impl App {
                     Some(Confirm::RemovePack(id, _)) => {
                         let _ = self.cmd.send(Cmd::RemovePack(id));
                     }
+                    Some(Confirm::GroupCall(chat, _, video)) => {
+                        let _ = self.cmd.send(Cmd::StartCall { chat, video });
+                    }
+                    Some(Confirm::GetTranscriber) => crate::transcribe::install(self.repaint_fn()),
                     None => {}
                 }
             }
@@ -142,7 +153,7 @@ impl App {
                 });
             }
             let q = db::fold(ng.search.trim());
-            egui::ScrollArea::vertical().id_salt("features_145").max_height(320.0).show(ui, |ui| {
+            scroller::elastic(ui, "features_145", egui::ScrollArea::vertical().id_salt("features_145").max_height(320.0), |area, ui| area.show(ui, |ui| {
                 for (jid, name) in contacts.iter().filter(|(j, n)| q.is_empty() || db::fold(n).contains(&q) || j.contains(&q)) {
                     let on = ng.picked.contains(jid);
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::click());
@@ -166,7 +177,7 @@ impl App {
                         }
                     }
                 }
-            });
+            }));
             ui.add_space(10.0);
             let ok = !ng.picked.is_empty() && (adding || !ng.name.trim().is_empty());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -453,8 +464,7 @@ impl App {
                     if video {
                         self.play_video(path, "View once video", 0.0);
                     } else {
-                        let ctx = ui.ctx().clone();
-                        self.viewer = Some(msgops::Viewer { chat: chat.clone(), items: vec![(m.id.clone(), Some(path.clone()))], idx: 0, zoom: 1.0, pan: Vec2::ZERO, opened: ctx.input(|i| i.time), rot: 0 });
+                        self.viewer = Some(msgops::Viewer { chat: chat.clone(), items: vec![(m.id.clone(), Some(path.clone()))], idx: 0, zoom: 1.0, pan: Vec2::ZERO, from: None, grow: Spring::new(0.0), at: 0.0, closing: false, rot: 0 });
                     }
                 }
                 None => actions.push(Action::Download(m.id.clone(), true, true)),
@@ -482,7 +492,7 @@ impl App {
         let is_group = chat.ends_with("@g.us");
         let is_channel = chat.ends_with("@newsletter");
         let ctx = ui.ctx().clone();
-        egui::Frame::new().fill(HEADER()).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+        egui::Frame::new().fill(if style::style() == 1 { Color32::TRANSPARENT } else { HEADER() }).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if icon_btn(ui, icons::X, 18.0, "Close", false).clicked() {
@@ -494,7 +504,7 @@ impl App {
         let members = self.group_info.as_ref().filter(|g| g.0 == chat).map(|g| g.2.clone());
         let me = self.me.as_ref().map(|m| m.0.clone()).unwrap_or_default();
         let am_admin = members.as_ref().is_some_and(|ms| ms.iter().any(|m| m.jid == me && m.admin));
-        egui::ScrollArea::vertical().id_salt("features_497").auto_shrink([false, false]).show(ui, |ui| {
+        scroller::elastic(ui, "features_497", egui::ScrollArea::vertical().id_salt("features_497").auto_shrink([false, false]), |area, ui| area.show(ui, |ui| {
             ui.add_space(16.0);
             ui.vertical_centered(|ui| {
                 let (r, resp) = ui.allocate_exact_size(Vec2::splat(140.0), Sense::click());
@@ -511,7 +521,6 @@ impl App {
                 if is_group {
                     // WhatsApp: view / change the group photo (anyone can, unless only admins may edit)
                     egui::Popup::menu(&resp).show(|ui| {
-                        ui.set_min_width(190.0);
                         if has_photo && menu_item(ui, icons::MAGNIFYING_GLASS, "View photo", false) {
                             self.view_avatar(&ctx, &chat);
                             ui.close();
@@ -710,7 +719,6 @@ impl App {
                     let label = format!("Disappearing messages · {}", crate::backend::human_secs_pub(cur));
                     let r = info_row(ui, icons::CLOCK, &label);
                     egui::Popup::menu(&r).show(|ui| {
-                        ui.set_min_width(200.0);
                         for (secs, l) in TIMERS {
                             if menu_item(ui, if secs == cur { icons::CHECK_CIRCLE } else { icons::CIRCLE }, l, false) {
                                 let _ = self.cmd.send(Cmd::SetTimer { chat: chat.clone(), secs });
@@ -725,7 +733,6 @@ impl App {
                     }
                     let r = info_row(ui, icons::GEAR_SIX, "Group settings");
                     egui::Popup::menu(&r).show(|ui| {
-                        ui.set_min_width(260.0);
                         if menu_item(ui, icons::CHAT_CIRCLE_TEXT, "Only admins can send messages", false) {
                             let _ = self.cmd.send(Cmd::EditGroup { jid: chat.clone(), edit: GroupEdit::Announce(true) });
                             ui.close();
@@ -784,7 +791,6 @@ impl App {
                                 if !mine {
                                     let (gj, mj, mn, adm) = (chat.clone(), m.jid.clone(), m.name.clone(), m.admin);
                                     resp.context_menu(|ui| {
-                                        ui.set_min_width(220.0);
                                         if menu_item(ui, icons::CHAT_CIRCLE_TEXT, &format!("Message {}", mn.trim_start_matches("~ ")), false) {
                                             self.open_chat(&mj, None);
                                             ui.close();
@@ -827,7 +833,7 @@ impl App {
                 }
             });
             ui.add_space(20.0);
-        });
+        }));
     }
 
     fn info_media(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -874,7 +880,7 @@ impl App {
                             if let Some(chat) = self.open.clone() {
                                 let items = db::chat_images(&self.db, &chat).unwrap_or_default();
                                 let idx = items.iter().position(|(i, _)| i == id).unwrap_or(0);
-                                self.viewer = Some(msgops::Viewer { chat, items, idx, zoom: 1.0, pan: Vec2::ZERO, opened: ctx.input(|i| i.time), rot: 0 });
+                                self.viewer = Some(msgops::Viewer { chat, items, idx, zoom: 1.0, pan: Vec2::ZERO, from: None, grow: Spring::new(0.0), at: 0.0, closing: false, rot: 0 });
                             }
                         } else {
                             match path {
@@ -908,60 +914,26 @@ fn dx_docs(conn: &Connection, chat: &str) -> Vec<(String, String, Option<String>
 /// Centered dialog with a dimmed backdrop.
 pub(super) fn modal(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut egui::Ui)) {
     let screen = ctx.content_rect();
-    let t = entrance(ctx, egui::Id::unique(("modal_t", id)), 0.22);
+    flow::backdrop(ctx, egui::Id::unique(("modal_bg", id)));
+    flow::dialog(ctx, egui::Id::unique(("modal", id)));
     egui::Area::new(egui::Id::unique(("modal_bg", id))).fixed_pos(screen.min).order(egui::Order::Foreground).show(ctx, |ui| {
         let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-        ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha((150.0 * super::fx::ease(t)) as u8));
+        ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(150));
     });
-    let area = egui::Area::new(egui::Id::unique(("modal", id))).anchor(Align2::CENTER_CENTER, Vec2::ZERO).order(egui::Order::Tooltip).show(ctx, |ui| {
-        ui.multiply_opacity(super::fx::ease(t * 1.4));
-        let f = super::style::card_frame(ctx.global_style().visuals.window_fill);
+    egui::Area::new(egui::Id::unique(("modal", id))).anchor(Align2::CENTER_CENTER, Vec2::ZERO).order(egui::Order::Tooltip).show(ctx, |ui| {
+        let f = super::style::card_frame(ctx.global_style().visuals.window_fill).fill(super::style::popup_fill());
         let f = if super::style::look().hard_shadow > 0.0 { f } else { f.shadow(egui::epaint::Shadow { offset: [0, 12], blur: 32, spread: 0, color: Color32::from_black_alpha(120) }) };
         // never taller than the window: long content (big groups' read lists…) scrolls inside
         let max_h = (screen.height() - 60.0).max(120.0);
         f.inner_margin(Margin::same(18))
             .show(ui, |ui| {
                 ui.set_width(width);
-                egui::ScrollArea::vertical().id_salt(("modal_scroll", id)).max_height(max_h - 36.0).min_scrolled_height(max_h - 36.0).auto_shrink([false, true]).show(ui, |ui| {
+                scroller::elastic(ui, ("modal_scroll", id), egui::ScrollArea::vertical().id_salt(("modal_scroll", id)).max_height(max_h - 36.0).min_scrolled_height(max_h - 36.0).auto_shrink([false, true]), |area, ui| area.show(ui, |ui| {
                     ui.set_width(width);
                     add(ui);
-                });
+                }));
             });
     });
-    pop_layer(ctx, area.response.layer_id, area.response.rect, t);
-}
-
-/// 0→1 over `secs` since this id started showing (it restarts after a frame without it).
-pub(super) fn entrance(ctx: &egui::Context, key: egui::Id, secs: f32) -> f32 {
-    if super::fx::ANIM_OFF.load(std::sync::atomic::Ordering::Relaxed) {
-        return 1.0;
-    }
-    let now = ctx.input(|i| i.time);
-    let frame = ctx.cumulative_frame_nr();
-    let start = ctx.data_mut(|d| {
-        let e = d.get_temp_mut_or(key, (now, frame));
-        if frame > e.1 + 1 {
-            e.0 = now;
-        }
-        e.1 = frame;
-        e.0
-    });
-    let t = ((now - start) as f32 / secs).clamp(0.0, 1.0);
-    if t < 1.0 {
-        ctx.request_repaint();
-    }
-    t
-}
-
-/// Grows a layer from 92 % to full size around its centre with a soft overshoot.
-pub(super) fn pop_layer(ctx: &egui::Context, layer: egui::LayerId, rect: egui::Rect, t: f32) {
-    if t >= 1.0 {
-        ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
-        return;
-    }
-    let s = 0.96 + 0.04 * super::fx::ease(t);
-    let c = rect.center().to_vec2();
-    ctx.set_transform_layer(layer, egui::emath::TSTransform::new(c * (1.0 - s), s));
 }
 
 fn action_tile(ui: &mut egui::Ui, glyph: &str, label: &str, enabled: bool) -> egui::Response {
@@ -1167,6 +1139,7 @@ impl App {
                     }
                 };
                 let resp = ui.interact(tr, egui::Id::unique(("alb", &m.id)), Sense::click());
+                self.media_rects.insert(m.id.clone(), tr);
                 match tex {
                     Some(t) => {
                         egui::Image::new(&t).uv(cover_uv(t.size_vec2(), tr.size())).corner_radius(7).paint_at(ui, tr);
@@ -1202,7 +1175,7 @@ impl App {
                 }
                 if resp.secondary_clicked() {
                     let at = ctx.pointer_latest_pos().unwrap_or(tr.center());
-                    self.msg_menu = Some(super::msgops::MsgMenu { id: m.id.clone(), at, opened: Instant::now() });
+                    self.msg_menu = Some(super::msgops::MsgMenu { id: m.id.clone(), at, opened: Moment::now() });
                 }
             }
             let last = group.last().unwrap();

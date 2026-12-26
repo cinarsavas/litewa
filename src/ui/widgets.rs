@@ -19,15 +19,15 @@ pub(crate) fn paint_icon(p: &egui::Painter, center: egui::Pos2, glyph: &str, siz
 pub(crate) fn icon_btn(ui: &mut egui::Ui, glyph: &str, size: f32, tip: &str, active: bool) -> egui::Response {
     let side = size + 16.0;
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
-    let hov = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
-    let press = ui.ctx().animate_bool_with_time(resp.id.with("p"), resp.is_pointer_button_down_on(), 0.08);
+    let hov = flow::on(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    let press = flow::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
     let p = ui.painter();
     if hov > 0.0 || active {
         let a = if active { 1.0 } else { hov };
-        p.circle_filled(r.center(), side / 2.0 * (0.85 + 0.15 * a) * (1.0 - 0.06 * press), if active { ACCENT().gamma_multiply(0.18) } else { SELECTED().gamma_multiply(a) });
+        p.circle_filled(r.center(), side / 2.0 * (0.85 + 0.15 * a) * (1.0 - 0.10 * press), if active { ACCENT().gamma_multiply(0.18) } else { SELECTED().gamma_multiply(a) });
     }
     let col = if active { ACCENT() } else { MUTED().lerp_to_gamma(TEXT(), hov) };
-    paint_icon(p, r.center(), glyph, size * (1.0 - 0.08 * press), col, active && glyph != icons::X);
+    paint_icon(p, r.center(), glyph, size * (1.0 - 0.16 * press), col, active && glyph != icons::X);
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
@@ -38,8 +38,8 @@ pub(crate) fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Respo
     let size = Vec2::new(g.size().x + 26.0, 30.0);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let gliding = GLIDE.with(|g| g.borrow().is_some());
-    let k = if gliding { 0.0 } else { ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.18) };
-    let hov = ui.ctx().animate_bool_with_time(resp.id.with("hov"), resp.hovered(), 0.12);
+    let k = if gliding { 0.0 } else { flow::on(ui.ctx(), resp.id.with("sel"), selected, 0.18) };
+    let hov = flow::on(ui.ctx(), resp.id.with("hov"), resp.hovered(), 0.12);
     let on = CARD().lerp_to_gamma(ACCENT(), if light() { 0.2 } else { 0.25 });
     let bg = CARD().lerp_to_gamma(on, k).lerp_to_gamma(SELECTED(), hov * (1.0 - k) * 0.6);
     if super::style::style() == 0 {
@@ -49,7 +49,7 @@ pub(crate) fn chip(ui: &mut egui::Ui, text: &str, selected: bool) -> egui::Respo
     }
     let sel_col = if light() { shade(ACCENT(), -0.25) } else { shade(ACCENT(), 0.25) };
     if gliding {
-        let kt = ui.ctx().animate_bool_with_time(resp.id.with("sel"), selected, 0.25);
+        let kt = flow::on(ui.ctx(), resp.id.with("sel"), selected, 0.25);
         let col = MUTED().lerp_to_gamma(sel_col, kt);
         if selected {
             GLIDE.with(|gl| {
@@ -85,13 +85,13 @@ pub(crate) fn glide_chips<R>(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut 
     let ctx = ui.ctx().clone();
     let p = ui.painter();
     if let Some(t) = sel {
-        let secs = if super::fx::ANIM_OFF.load(std::sync::atomic::Ordering::Relaxed) { 0.0 } else { 0.28 };
-        let a = |n: &str, v: f32, s: f32| ctx.animate_value_with_time(egui::Id::unique(("glide", id, n)), v, s);
-        let secs = secs * 0.8;
-        let (x0, x1, y0) = (a("x0", t.left(), secs), a("x1", t.right(), secs), a("y0", t.top(), secs));
-        let r = egui::Rect::from_min_size(egui::pos2(x0, y0), Vec2::new((x1 - x0).max(4.0), t.height()));
+        let (r, moving) = flow::travel(&ctx, egui::Id::unique(("glide", id)), ui.max_rect().min, t, Tuning::new(0.36, 0.78));
         let on = ACCENT().gamma_multiply(if light() { 0.2 } else { 0.28 });
-        p.rect_filled(r, look_pill(15.0), on);
+        if super::style::real_glass() {
+            p.add(super::style::selection_glass(r, look_pill(15.0), on, moving));
+        } else {
+            p.rect_filled(r, look_pill(15.0), on);
+        }
         p.rect_stroke(r, look_pill(15.0), Stroke::new(1.0, ACCENT().gamma_multiply(0.35)), egui::StrokeKind::Inside);
     }
     p.extend(labels);
@@ -104,8 +104,8 @@ pub(crate) fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
     // long labels wrap onto a second line and the row grows with them
     let g = ui.painter().layout(label.to_string(), FontId::proportional(14.5), TEXT(), w - 64.0);
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, (g.size().y + 14.0).max(36.0)), Sense::click());
-    let k = ui.ctx().animate_bool_with_time(resp.id, *on, 0.2);
-    let hov = ui.ctx().animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+    let k = flow::on(ui.ctx(), resp.id, *on, 0.2);
+    let hov = flow::on(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
     let p = ui.painter();
     if hov > 0.0 {
         p.rect_filled(r.expand2(Vec2::new(6.0, 0.0)), 8.0, SELECTED().gamma_multiply(0.5 * hov));
@@ -113,13 +113,22 @@ pub(crate) fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
     p.galley(egui::pos2(r.left(), r.center().y - g.size().y / 2.0), g, TEXT());
     let track = egui::Rect::from_center_size(egui::pos2(r.right() - 22.0, r.center().y), Vec2::new(40.0, 22.0));
     p.rect_filled(track, 11.0, SELECTED().lerp_to_gamma(ACCENT(), k));
-    let x = egui::lerp(track.left() + 11.0..=track.right() - 11.0, fx::ease_back(k));
-    // the knob stretches while it's pressed, like iOS
-    let press = ui.ctx().animate_bool_with_time(resp.id.with("p"), resp.is_pointer_button_down_on(), 0.1);
-    let knob = egui::Rect::from_center_size(egui::pos2(x, track.center().y), Vec2::new(17.0 + 5.0 * press, 17.0));
-    let knob = knob.translate(Vec2::new(if *on { -2.5 * press } else { 2.5 * press }, 0.0));
-    p.rect_filled(knob.translate(Vec2::new(0.0, 1.0)), 8.5, Color32::from_black_alpha(40));
-    p.rect_filled(knob, 8.5, Color32::WHITE);
+    // the knob travels on a spring, stretches with its speed, and is held as a clear lens
+    let held = flow::on(ui.ctx(), resp.id.with("held"), resp.is_pointer_button_down_on(), 0.1);
+    let rest = Vec2::splat(17.0);
+    let size = rest + Vec2::new(7.0 * held, 0.0);
+    let end = if *on { track.right() - 11.0 - 3.5 * held } else { track.left() + 11.0 + 3.5 * held };
+    let to = egui::Rect::from_center_size(egui::pos2(end, track.center().y), size);
+    let (knob, moving) = flow::travel(ui.ctx(), resp.id.with("knob"), track.min, to, Tuning::new(0.30, 0.72));
+    let k_lens = held.max(moving);
+    let radius = knob.height() / 2.0;
+    if super::style::real_glass() && k_lens > 0.02 {
+        let lens = knob.expand2(Vec2::new(4.0, 3.5) * k_lens);
+        p.add(super::style::selection_glass(lens, lens.height() / 2.0, Color32::from_white_alpha((235.0 * (1.0 - 0.8 * k_lens)) as u8), k_lens));
+    } else {
+        p.rect_filled(knob.translate(Vec2::new(0.0, 1.0)), radius, Color32::from_black_alpha(40));
+        p.rect_filled(knob, radius, Color32::WHITE);
+    }
     if resp.clicked() {
         *on = !*on;
         return true;
@@ -140,20 +149,22 @@ pub(crate) fn segmented(ui: &mut egui::Ui, id: &str, options: &[&str], current: 
         rects.push(egui::Rect::from_min_size(egui::pos2(x, r.top() + 3.0), Vec2::new(*w, 26.0)));
         x += w;
     }
-    // sliding selection pill
-    let sel_id = egui::Id::unique(("seg", id));
-    let target = rects.get(current).map(|r| r.left()).unwrap_or(r.left());
-    let left = ui.ctx().animate_value_with_time(sel_id, target, 0.24);
-    let width = ui.ctx().animate_value_with_time(sel_id.with("w"), rects.get(current).map(|r| r.width()).unwrap_or(10.0), 0.24);
+    // sliding selection pill (relative to the row, so moving or scrolling it doesn't set it off)
     if let Some(cr) = rects.get(current) {
-        let pill = egui::Rect::from_min_size(egui::pos2(left, cr.top()), Vec2::new(width, cr.height()));
+        let (pill, moving) = flow::travel(ui.ctx(), egui::Id::unique(("seg", id)), r.min, *cr, Tuning::new(0.34, 0.78));
         let sel = if light() { Color32::WHITE } else { SELECTED() };
-        ui.painter().rect_filled(pill, (look_pill(10.0) - 2.0).clamp(2.0, 14.0), sel);
+        let radius = (look_pill(10.0) - 2.0).clamp(2.0, 14.0);
+        if super::style::real_glass() {
+            let lifted = pill.expand2(Vec2::new(3.0, 3.0) * moving);
+            ui.painter().add(super::style::selection_glass(lifted, radius, sel, moving));
+        } else {
+            ui.painter().rect_filled(pill, radius, sel);
+        }
     }
     let mut out = None;
     for (i, (o, rr)) in options.iter().zip(&rects).enumerate() {
         let resp = ui.interact(*rr, egui::Id::unique(("seg", id, i)), Sense::click());
-        let col = if i == current { TEXT() } else { MUTED() };
+        let col = MUTED().lerp_to_gamma(TEXT(), flow::on(ui.ctx(), resp.id.with("sel"), i == current, 0.16));
         ui.painter().text(rr.center(), Align2::CENTER_CENTER, *o, font.clone(), col);
         if resp.clicked() && i != current {
             out = Some(i);
@@ -168,7 +179,7 @@ pub(crate) fn search_pill(ui: &mut egui::Ui, text: &mut String, id: &str, hint: 
     let (r, _) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::hover());
     let id = egui::Id::unique(id);
     let focused = ui.ctx().memory(|m| m.has_focus(id));
-    let k = ui.ctx().animate_bool_with_time(id.with("f"), focused, 0.15);
+    let k = flow::on(ui.ctx(), id.with("f"), focused, 0.15);
     let p = ui.painter();
     let rad = look_pill(19.0);
     super::style::surface(p, r, rad, CARD());
@@ -268,42 +279,68 @@ pub(crate) fn paint_wallpaper(ctx: &egui::Context, p: &egui::Painter, rect: egui
     }
 }
 
-/// One row in a popup / context menu: icon + label, full width, hover highlight.
-pub(crate) fn menu_item(ui: &mut egui::Ui, glyph: &str, label: &str, danger: bool) -> bool {
-    let w = ui.available_width().max(200.0);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
-    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.08);
+/// Width of a menu: as wide as its longest row needs, and no wider. Rows report what they need;
+/// the menu follows from the next (still invisible) pass on.
+fn menu_width(ui: &egui::Ui, need: f32) -> f32 {
+    #[derive(Clone, Copy, Default)]
+    struct W {
+        frame: u64,
+        widest: f32,
+        last: f32,
+    }
+    let id = ui.scope_id().with("menu_w");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let mut w = ui.ctx().data(|d| d.get_temp::<W>(id)).unwrap_or_default();
+    if w.frame != frame {
+        // closed for a while: other rows may be in it now
+        w = W { frame, last: if frame - w.frame <= 2 { w.widest } else { 0.0 }, widest: 0.0 };
+    }
+    w.widest = w.widest.max(need);
+    ui.ctx().data_mut(|d| d.insert_temp(id, w));
+    if w.widest > w.last + 0.5 {
+        ui.ctx().request_discard("menu width");
+    }
+    w.widest.max(w.last)
+}
+
+fn menu_row(ui: &mut egui::Ui, label: &str, danger: bool, arrow: bool) -> (egui::Rect, egui::Response, Arc<egui::Galley>) {
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(14.5), if danger { DANGER() } else { TEXT() });
+    let w = menu_width(ui, 36.0 + g.size().x + if arrow { 34.0 } else { 16.0 });
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::click());
+    (r, resp, g)
+}
+
+fn paint_menu_row(ui: &egui::Ui, r: egui::Rect, g: Arc<egui::Galley>, glyph: &str, danger: bool, hov: f32) {
     let p = ui.painter();
     if hov > 0.0 {
         p.rect_filled(r, (super::style::look().card as f32 * 0.6).clamp(3.0, 10.0), if danger { DANGER().gamma_multiply(0.14 * hov) } else { SELECTED().gamma_multiply(hov) });
     }
-    let fg = if danger { DANGER() } else { TEXT() };
     paint_icon(p, r.left_center() + Vec2::new(18.0, 0.0), glyph, 17.0, if danger { DANGER() } else { MUTED().lerp_to_gamma(TEXT(), hov) }, false);
-    p.text(r.left_center() + Vec2::new(40.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.5), fg);
+    p.galley(egui::pos2(r.left() + 36.0, r.center().y - g.size().y / 2.0), g, TEXT());
+}
+
+/// One row in a popup / context menu: icon + label, hover highlight.
+pub(crate) fn menu_item(ui: &mut egui::Ui, glyph: &str, label: &str, danger: bool) -> bool {
+    let (r, resp, g) = menu_row(ui, label, danger, false);
+    let hov = flow::on(ui.ctx(), resp.id, resp.hovered(), 0.08);
+    paint_menu_row(ui, r, g, glyph, danger, hov);
     resp.clicked()
 }
 
 /// A menu row (same look as `menu_item`) with a ▸ that opens `content` beside it.
 pub(crate) fn submenu_item(ui: &mut egui::Ui, glyph: &str, label: &str, content: impl FnOnce(&mut egui::Ui)) {
-    let w = ui.available_width().max(200.0);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click());
-    let open = egui::containers::menu::SubMenu::new().show(ui, &resp, |ui| {
-        ui.set_width(210.0);
-        content(ui)
-    });
-    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || open.is_some(), 0.08);
-    let p = ui.painter();
-    if hov > 0.0 {
-        p.rect_filled(r, (super::style::look().card as f32 * 0.6).clamp(3.0, 10.0), SELECTED().gamma_multiply(hov));
-    }
-    paint_icon(p, r.left_center() + Vec2::new(18.0, 0.0), glyph, 17.0, MUTED().lerp_to_gamma(TEXT(), hov), false);
-    p.text(r.left_center() + Vec2::new(40.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.5), TEXT());
-    paint_icon(p, r.right_center() - Vec2::new(14.0, 0.0), super::icons::CARET_RIGHT, 13.0, MUTED(), false);
+    let (r, resp, g) = menu_row(ui, label, false, true);
+    let open = egui::containers::menu::SubMenu::new().show(ui, &resp, content);
+    let hov = flow::on(ui.ctx(), resp.id, resp.hovered() || open.is_some(), 0.08);
+    paint_menu_row(ui, r, g, glyph, false, hov);
+    paint_icon(ui.painter(), r.right_center() - Vec2::new(14.0, 0.0), super::icons::CARET_RIGHT, 13.0, MUTED(), false);
 }
 
 /// Thin divider inside a menu.
 pub(crate) fn menu_sep(ui: &mut egui::Ui) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 9.0), Sense::hover());
+    let w = menu_width(ui, 0.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 9.0), Sense::hover());
     ui.painter().line_segment([r.left_center() + Vec2::new(8.0, 0.0), r.right_center() - Vec2::new(8.0, 0.0)], Stroke::new(1.0, LINE()));
 }
 
