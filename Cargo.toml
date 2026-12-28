@@ -1,6 +1,6 @@
 [package]
 name = "litewa"
-version = "0.11.1"
+version = "0.12.0"
 edition = "2024"
 description = "Lightweight native WhatsApp desktop client (egui + whatsapp-rust)"
 license = "MIT"
@@ -74,6 +74,8 @@ global-hotkey = "0.7"
 windows-capture = "2.0" # screen sharing (Windows Graphics Capture)
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Wdk_Graphics_Direct3D"] } # the API key is stored encrypted
 nokhwa = { version = "0.10", features = ["input-msmf"] }
+# the video, sound and picture codecs Windows has
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_Graphics_Imaging", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Shell_PropertiesSystem"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nokhwa = { version = "0.10", features = ["input-v4l"] }

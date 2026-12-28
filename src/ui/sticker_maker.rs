@@ -19,6 +19,7 @@ const S: u32 = 512;
 const SIDE: Vec2 = Vec2::splat(S as f32);
 /// Sounds on stickers: WhatsApp plays up to 30 seconds.
 const MAX_SOUND: f32 = 30.0;
+const HZ: f32 = 48_000.0;
 /// Moving stickers. WhatsApp recommends 10 seconds; what it really checks is the file size.
 const MAX_SECS: f32 = 30.0;
 const NICE_SECS: f32 = 10.0;
@@ -70,8 +71,8 @@ const TABS: [(Tab, &str, &str); 10] = [
 
 #[derive(Clone)]
 struct Sound {
-    /// 16 kHz mono
-    pcm: Arc<Vec<i16>>,
+    /// stereo at 48 kHz
+    pcm: Arc<Vec<f32>>,
     name: String,
     start: f32,
     len: f32,
@@ -79,24 +80,32 @@ struct Sound {
 }
 
 impl Sound {
-    fn new(pcm: Vec<i16>, name: String) -> Self {
-        let len = (pcm.len() as f32 / 16_000.0).min(MAX_SOUND);
+    fn new(pcm: Vec<f32>, name: String) -> Self {
+        let len = (pcm.len() as f32 / 2.0 / HZ).min(MAX_SOUND);
         Self { pcm: Arc::new(pcm), name, start: 0.0, len, volume: 1.0 }
     }
-    fn secs(&self) -> f32 {
-        self.pcm.len() as f32 / 16_000.0
+    /// From the microphone (16 kHz mono).
+    fn spoken(pcm: &[i16]) -> Self {
+        let at = |i: usize| pcm.get(i).or(pcm.last()).copied().unwrap_or(0) as f32 / 32_768.0;
+        let v = (0..pcm.len() * 3).flat_map(|i| { let k = (i % 3) as f32 / 3.0; let s = at(i / 3) * (1.0 - k) + at(i / 3 + 1) * k; [s, s] }).collect();
+        Self::new(v, "Your voice".into())
     }
-    fn cut(&self) -> Vec<i16> {
-        let a = ((self.start * 16_000.0) as usize).min(self.pcm.len());
-        let b = (a + (self.len.min(MAX_SOUND) * 16_000.0) as usize).min(self.pcm.len());
+    fn secs(&self) -> f32 {
+        self.pcm.len() as f32 / 2.0 / HZ
+    }
+    fn cut(&self) -> Vec<f32> {
+        let all = self.pcm.len() / 2;
+        let a = ((self.start * HZ) as usize).min(all);
+        let b = (a + (self.len.min(MAX_SOUND) * HZ) as usize).min(all);
         let n = b - a;
         // a few milliseconds of fade, so a cut in the middle doesn't click
-        let fade = 320.min(n / 2).max(1);
-        self.pcm[a..b]
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (*s as f32 * self.volume * (i.min(n - i) as f32 / fade as f32).min(1.0)).clamp(-32_000.0, 32_000.0) as i16)
-            .collect()
+        let fade = 960.min(n / 2).max(1);
+        self.pcm[a * 2..b * 2].iter().enumerate().map(|(i, s)| (s * self.volume * (((i / 2).min(n - i / 2)) as f32 / fade as f32).min(1.0)).clamp(-0.98, 0.98)).collect()
+    }
+    /// Heights for drawing it.
+    fn wave(&self, bars: usize) -> Vec<f32> {
+        let mono: Vec<i16> = self.pcm.chunks_exact(2).step_by(3).map(|c| ((c[0] + c[1]) * 16_000.0) as i16).collect();
+        voice::wave(&mono, bars)
     }
 }
 
@@ -664,7 +673,7 @@ fn shaped(s: Shape, c: Vec2, edge: f32) -> f32 {
 // ───────────── the window ─────────────
 
 /// What a file turned out to be: its pictures, and the sound of a video.
-type Opened = Result<(Vec<(RgbaImage, u32)>, Option<Vec<i16>>, String), String>;
+type Opened = Result<(Vec<(RgbaImage, u32)>, Option<Vec<f32>>, String), String>;
 /// The finished files: sticker and sound.
 type Made = Result<(PathBuf, Option<PathBuf>), String>;
 
@@ -696,7 +705,7 @@ pub(crate) struct StickerMaker {
     ai: Option<(Receiver<Result<Vec<Vec<u8>>, String>>, Arc<AtomicU32>)>,
     making: Option<(Receiver<Made>, Arc<AtomicU32>, bool)>,
     record: Option<voice::Recorder>,
-    player: Option<voice::Player>,
+    player: Option<crate::player::SoundPlayer>,
     query: String,
     write: bool,
     status: String,
@@ -755,7 +764,7 @@ impl StickerMaker {
         self.set_frames(vec![(img.to_rgba8(), 0)], None, String::new());
     }
 
-    fn set_frames(&mut self, frames: Vec<(RgbaImage, u32)>, sound: Option<Vec<i16>>, name: String) {
+    fn set_frames(&mut self, frames: Vec<(RgbaImage, u32)>, sound: Option<Vec<f32>>, name: String) {
         let (w, h) = frames[0].0.dimensions();
         let old = std::mem::replace(&mut self.p, Project::blank());
         // what was put on the last picture stays (a new background for the same joke)
@@ -913,10 +922,10 @@ impl StickerMaker {
                 let bytes = anim_sticker::with_info(p.encode(&d2)?, &pack, &author, &tags)?;
                 let sound = match &p.sound {
                     Some(s) => {
-                        let note = voice::encode_sound(&s.cut())?;
-                        anyhow::ensure!(note.ogg.len() <= 1_000_000, "the sound is too long");
+                        let ogg = voice::encode_sound(&s.cut())?;
+                        anyhow::ensure!(ogg.len() <= 1_000_000, "the sound is too long");
                         let f = dir.join(format!("sound-{stamp}.ogg"));
-                        std::fs::write(&f, note.ogg)?;
+                        std::fs::write(&f, ogg)?;
                         Some(f)
                     }
                     None => None,
@@ -946,10 +955,10 @@ impl StickerMaker {
         self.write = true;
     }
 
-    fn hear(&mut self, repaint: Arc<dyn Fn() + Send + Sync>) {
+    fn hear(&mut self) {
         self.clock = 0.0;
         if let Some(s) = &self.p.sound {
-            match voice::Player::start("sticker".into(), s.cut(), repaint) {
+            match crate::player::SoundPlayer::start("sticker".into(), s.cut()) {
                 Ok(p) => self.player = Some(p),
                 Err(e) => self.status = format!("Playback: {e:#}"),
             }
@@ -957,17 +966,16 @@ impl StickerMaker {
     }
 }
 
-fn open_file(path: &std::path::Path) -> anyhow::Result<(Vec<(RgbaImage, u32)>, Option<Vec<i16>>, String)> {
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+fn open_file(path: &std::path::Path) -> anyhow::Result<(Vec<(RgbaImage, u32)>, Option<Vec<f32>>, String)> {
     let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "3gp") {
+    if crate::player::ends_in(path, &crate::player::VIDEOS) {
         let (secs, _, _) = crate::player::video_info(path)?;
         let secs = secs.min(MAX_SECS as f64);
         let fps = if secs > NICE_SECS as f64 { 10.0 } else { 15.0 };
         let shots = crate::player::frames(path, 0.0, secs, fps, 480)?;
         let times: Vec<f64> = shots.iter().map(|s| s.1).chain([secs.max(shots.last().map_or(0.0, |s| s.1 + 0.05))]).collect();
         let frames = shots.into_iter().enumerate().map(|(i, s)| (s.0, (((times[i + 1] - times[i]) * 1000.0).round() as u32).max(20))).collect();
-        return Ok((frames, crate::sound::decode_file(path, MAX_SOUND).ok(), name));
+        return Ok((frames, crate::sound::decode_full(path, MAX_SOUND).ok(), name));
     }
     let bytes = std::fs::read(path)?;
     if bytes.starts_with(b"GIF8") || bytes.windows(4).take(4096).any(|w| w == b"ANIM") {
@@ -1078,6 +1086,9 @@ impl App {
         }
         // time
         let total = sm.p.total();
+        if sm.player.is_some() {
+            ctx.request_repaint();
+        }
         if let Some(pl) = &sm.player
             && pl.finished()
         {
@@ -1137,7 +1148,7 @@ impl App {
                     ui.horizontal(|ui| {
                         let idle = !sm.busy();
                         if ui.add_enabled(idle, egui::Button::new(labeled(icons::FOLDER_OPEN, "Open"))).on_hover_text("A photo, GIF or video").clicked()
-                            && let Some(path) = rfd::FileDialog::new().add_filter("Pictures, GIFs, videos", &["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "3gp"]).pick_file()
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Pictures, GIFs, videos", &media::pictures_and_videos()).pick_file()
                         {
                             sm.open(path, self.repaint_fn());
                         }
@@ -1254,7 +1265,7 @@ impl App {
                 p.text(rect.center() + Vec2::new(0.0, 18.0), Align2::CENTER_CENTER, "Drop a photo, GIF or video here", bold(17.0), Color32::WHITE);
                 p.text(rect.center() + Vec2::new(0.0, 44.0), Align2::CENTER_CENTER, "or click to pick one", FontId::proportional(14.0), Color32::from_gray(210));
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("Pictures, GIFs, videos", &["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "3gp"]).pick_file()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Pictures, GIFs, videos", &media::pictures_and_videos()).pick_file()
                 {
                     sm.open(path, self.repaint_fn());
                 }
@@ -1436,7 +1447,7 @@ impl App {
                 if on {
                     sm.player = None;
                 } else {
-                    sm.hear(self.repaint_fn());
+                    sm.hear();
                 }
             }
         }
@@ -1690,7 +1701,7 @@ impl App {
                 }
                 sm.query = q;
                 if ui.button(labeled(icons::IMAGE, "A picture from this PC")).clicked()
-                    && let Some(f) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]).pick_file()
+                    && let Some(f) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "avif", "tif"]).pick_file()
                 {
                     match std::fs::read(&f).ok().and_then(|b| media::load_picture(&b)) {
                         Some(i) => {
@@ -1878,7 +1889,7 @@ impl App {
                     if ui.button(labeled(icons::SQUARE, &format!("Stop · {t:.1} s"))).clicked() || t >= MAX_SOUND {
                         let pcm = sm.record.take().map(|r| r.samples()).unwrap_or_default();
                         if pcm.len() > 4_000 {
-                            sm.p.sound = Some(Sound::new(pcm, "Your voice".into()));
+                            sm.p.sound = Some(Sound::spoken(&pcm));
                             sm.change();
                         }
                     }
@@ -1892,11 +1903,9 @@ impl App {
                             }
                         }
                         if ui.button(labeled(icons::MUSIC_NOTES, "From a file")).on_hover_text("Music, or the sound of a video").clicked()
-                            && let Some(f) = rfd::FileDialog::new().add_filter("Sounds and videos", &["mp3", "m4a", "aac", "ogg", "opus", "wav", "flac", "mp4", "mov"]).pick_file()
+                            && let Some(f) = rfd::FileDialog::new().add_filter("Sounds and videos", &crate::player::SOUNDS.iter().chain(&crate::player::VIDEOS).copied().collect::<Vec<_>>()).pick_file()
                         {
-                            // voice messages are Opus, which the general reader doesn't know
-                            let opus = std::fs::read(&f).ok().and_then(|b| voice::decode_ogg(&b).ok());
-                            match opus.map(Ok).unwrap_or_else(|| crate::sound::decode_file(&f, 600.0)) {
+                            match crate::sound::decode_full(&f, 600.0) {
                                 Ok(pcm) => {
                                     sm.p.sound = Some(Sound::new(pcm, f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
                                     sm.change();
@@ -1907,7 +1916,7 @@ impl App {
                     });
                 }
                 let (mut hear, mut drop_it) = (false, false);
-                let playing = sm.player.as_ref().map(|p| p.position().as_secs_f32());
+                let playing = sm.player.as_ref().map(|p| p.position() as f32);
                 if let Some(s) = &mut sm.p.sound {
                     ui.add_space(4.0);
                     ui.label(RichText::new(format!("{} · {:.1} s", s.name, s.len)).font(bold(13.5)).color(TEXT()));
@@ -1920,7 +1929,7 @@ impl App {
                     let n = 60;
                     let id = egui::Id::unique(("sound_wave", Arc::as_ptr(&s.pcm) as usize));
                     let wave = ui.ctx().data(|d| d.get_temp::<Arc<Vec<f32>>>(id)).unwrap_or_else(|| {
-                        let w = Arc::new(voice::wave(&s.pcm, n));
+                        let w = Arc::new(s.wave(n));
                         ui.ctx().data_mut(|d| d.insert_temp(id, w.clone()));
                         w
                     });
@@ -1962,7 +1971,7 @@ impl App {
                 }
                 if hear {
                     if sm.player.take().is_none() {
-                        sm.hear(self.repaint_fn());
+                        sm.hear();
                     }
                 }
                 if drop_it {
@@ -2037,7 +2046,7 @@ impl App {
 
     /// The speaker on a sticker that has a sound: tap to hear it, tap again to stop.
     pub(super) fn sticker_speaker(&mut self, ui: &mut egui::Ui, r: egui::Rect, chat: &str, id: &str, label: &str) -> bool {
-        let playing = self.player.as_ref().is_some_and(|p| p.id == id && !p.finished());
+        let playing = self.sticker_player.as_ref().is_some_and(|p| p.id == id && !p.finished());
         let wait = self.sound_wait.as_deref() == Some(id);
         let b = egui::Rect::from_min_size(r.left_top() + Vec2::new(4.0, 4.0), Vec2::new(if label.is_empty() { 30.0 } else { 62.0 }, 28.0));
         let resp = ui.interact(b, egui::Id::unique(("speaker", id)), Sense::click());
@@ -2066,7 +2075,7 @@ impl App {
         let hit = resp.clicked();
         if resp.on_hover_text(if playing { "Stop" } else { "Play the sound" }).clicked() {
             if playing {
-                self.player = None;
+                self.sticker_player = None;
             } else {
                 self.sound_wait = Some(id.to_string());
                 let _ = self.cmd.send(Cmd::StickerSound { chat: chat.to_string(), id: id.to_string() });
@@ -2080,10 +2089,13 @@ impl App {
             return;
         }
         self.sound_wait = None;
-        let pcm = path.and_then(|p| std::fs::read(&p).ok().and_then(|b| voice::decode_ogg(&b).ok()).or_else(|| crate::sound::decode_file(&p, MAX_SOUND).ok()));
+        let pcm = path.and_then(|p| crate::sound::decode_full(&p, MAX_SOUND).ok());
         match pcm {
-            Some(pcm) => match voice::Player::start(id, pcm, self.repaint_fn()) {
-                Ok(p) => self.player = Some(p),
+            Some(pcm) => match crate::player::SoundPlayer::start(id, pcm) {
+                Ok(p) => {
+                    self.player = None; // one thing at a time
+                    self.sticker_player = Some(p);
+                }
                 Err(e) => self.toast(format!("Playback: {e:#}")),
             },
             None => self.toast("The sound of this sticker isn't available any more".into()),
@@ -2239,14 +2251,18 @@ mod tests {
 
     #[test]
     fn the_sound_is_cut_and_packed() {
-        let pcm: Vec<i16> = (0..16_000 * 40).map(|i| ((i as f32 * 0.17).sin() * 9_000.0) as i16).collect();
+        // different left and right, to see that both arrive
+        let pcm: Vec<f32> = (0..48_000 * 40).flat_map(|i| [(i as f32 * 440.0 / 48_000.0 * std::f32::consts::TAU).sin() * 0.4, (i as f32 * 9_000.0 / 48_000.0 * std::f32::consts::TAU).sin() * 0.2]).collect();
         let mut s = Sound::new(pcm, "x".into());
         assert_eq!(s.len, MAX_SOUND);
         s.start = 5.0;
-        let note = voice::encode_sound(&s.cut()).unwrap();
-        assert!(note.ogg.len() < 1_000_000 && note.seconds == 30, "{} bytes, {} s", note.ogg.len(), note.seconds);
-        let back = voice::decode_ogg(&note.ogg).unwrap();
-        assert!((back.len() as f32 / 16_000.0 - 30.0).abs() < 0.1);
+        let ogg = voice::encode_sound(&s.cut()).unwrap();
+        assert!(ogg.len() < 1_000_000, "{} bytes", ogg.len());
+        let back = voice::decode_ogg_full(&ogg).unwrap();
+        assert!((back.len() as f32 / 2.0 / HZ - 30.0).abs() < 0.05);
+        let turns = |c: usize| back[HZ as usize * 2..HZ as usize * 4].chunks_exact(2).map(|f| f[c]).collect::<Vec<_>>().windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32;
+        assert!((turns(0) - 440.0).abs() < 4.0 && (turns(1) - 9_000.0).abs() < 60.0, "{} {}", turns(0), turns(1));
+        assert!((Sound::spoken(&vec![0; 16_000]).secs() - 1.0).abs() < 0.01);
     }
 
     #[test]

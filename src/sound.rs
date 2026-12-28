@@ -182,8 +182,7 @@ fn ring_pcm(i: u8) -> (Vec<i16>, Duration) {
     }
 }
 
-/// Decode any audio file (mp3, wav, ogg, flac, m4a…) to 16 kHz mono, at most `max_secs`.
-pub fn decode_file(path: &std::path::Path, max_secs: f32) -> anyhow::Result<Vec<i16>> {
+fn read_mono(path: &std::path::Path, max_secs: f32) -> anyhow::Result<(Vec<f32>, f32)> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
     use symphonia::core::formats::FormatOptions;
@@ -224,6 +223,36 @@ pub fn decode_file(path: &std::path::Path, max_secs: f32) -> anyhow::Result<Vec<
     if mono.is_empty() {
         anyhow::bail!("no audio in that file");
     }
+    Ok((mono, src_rate))
+}
+
+/// Any sound (or the sound of a video) in full quality: stereo at 48 kHz, at most `max_secs`.
+pub fn decode_full(path: &std::path::Path, max_secs: f32) -> anyhow::Result<Vec<f32>> {
+    if let Some(v) = std::fs::read(path).ok().filter(|b| b.starts_with(b"OggS")).and_then(|b| crate::voice::decode_ogg_full(&b).ok()) {
+        return Ok(v);
+    }
+    let own = || read_mono(path, max_secs).map(|(v, r)| (v.iter().flat_map(|s| [*s, *s]).collect(), r as f64));
+    let (pcm, rate) = crate::mf::sound(path, max_secs as f64, &|| false).or_else(|_| own())?;
+    if rate == 48_000.0 {
+        return Ok(pcm);
+    }
+    let n = pcm.len() / 2;
+    let len = (n as f64 * 48_000.0 / rate) as usize;
+    Ok((0..len)
+        .flat_map(|i| {
+            let x = i as f64 * rate / 48_000.0;
+            let a = (x as usize).min(n - 1);
+            let (b, k) = ((a + 1).min(n - 1), (x - a as f64) as f32);
+            [pcm[a * 2] * (1.0 - k) + pcm[b * 2] * k, pcm[a * 2 + 1] * (1.0 - k) + pcm[b * 2 + 1] * k]
+        })
+        .collect())
+}
+
+/// Decode any audio file (mp3, wav, ogg, flac, m4a…) to 16 kHz mono, at most `max_secs`.
+pub fn decode_file(path: &std::path::Path, max_secs: f32) -> anyhow::Result<Vec<i16>> {
+    // what we can't read ourselves (WMA, AMR, the sound of an MKV…), Windows often can
+    let windows = || crate::mf::sound(path, max_secs as f64, &|| false).map(|(v, r)| (v.chunks_exact(2).map(|c| (c[0] + c[1]) / 2.0).collect::<Vec<f32>>(), r as f32));
+    let (mono, src_rate) = if crate::player::foreign(path) { windows().or_else(|_| read_mono(path, max_secs)) } else { read_mono(path, max_secs).or_else(|_| windows()) }?;
     // resample (linear) + normalise a bit + fade the end
     let n = (mono.len() as f32 * RATE / src_rate) as usize;
     let peak = mono.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(0.05);

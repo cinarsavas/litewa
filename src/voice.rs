@@ -72,9 +72,24 @@ pub fn encode(pcm: &[i16]) -> Result<VoiceNote> {
     encode_as(pcm, Application::Voip, 24_000)
 }
 
-/// The same for music and effects (the sound of a sticker).
-pub fn encode_sound(pcm: &[i16]) -> Result<VoiceNote> {
-    encode_as(pcm, Application::Audio, 40_000)
+/// Music and effects (the sound of a sticker): stereo at 48 kHz.
+pub fn encode_sound(pcm: &[f32]) -> Result<Vec<u8>> {
+    const FRAME: usize = 960; // 20 ms
+    let mut enc = OpusEncoder::new(48_000, 2, Application::Audio).map_err(|e| anyhow!("opus: {e}"))?;
+    enc.bitrate_bps = 112_000;
+    let head = OpusHead::for_encoder(&enc, 48_000);
+    let pre_skip = head.pre_skip as usize;
+    let mut out = Vec::new();
+    let mut w = OggOpusWriter::new(&mut out, head).map_err(|e| anyhow!("ogg: {e}"))?;
+    let mut f = pcm.to_vec();
+    f.resize((f.len() / 2 + pre_skip).div_ceil(FRAME) * FRAME * 2, 0.0);
+    let mut packet = vec![0u8; MAX_PACKET_BYTES];
+    for block in f.chunks_exact(FRAME * 2) {
+        let n = enc.encode(block, FRAME, &mut packet).map_err(|e| anyhow!("encode: {e}"))?;
+        w.write_packet(&packet[..n]).map_err(|e| anyhow!("ogg write: {e}"))?;
+    }
+    w.finish().map_err(|e| anyhow!("ogg finish: {e}"))?;
+    Ok(out)
 }
 
 fn encode_as(pcm: &[i16], what: Application, bitrate: i32) -> Result<VoiceNote> {
@@ -136,21 +151,29 @@ fn waveform(pcm: &[i16]) -> Vec<u8> {
 
 /// Decode an Ogg/Opus file to 16 kHz mono.
 pub fn decode_ogg(bytes: &[u8]) -> Result<Vec<i16>> {
+    let (pcm, ch) = decode_at(bytes, RATE)?;
+    Ok(pcm.chunks(ch).map(|f| ((f.iter().sum::<f32>() / ch as f32).clamp(-1.0, 1.0) * 32767.0) as i16).collect())
+}
+
+/// Decode an Ogg/Opus file in full quality: stereo at 48 kHz.
+pub fn decode_ogg_full(bytes: &[u8]) -> Result<Vec<f32>> {
+    let (pcm, ch) = decode_at(bytes, 48_000)?;
+    Ok(pcm.chunks(ch).flat_map(|f| [f[0], *f.get(1).unwrap_or(&f[0])]).collect())
+}
+
+fn decode_at(bytes: &[u8], rate: i32) -> Result<(Vec<f32>, usize)> {
     let mut r = OggOpusReader::new(std::io::Cursor::new(bytes)).map_err(|e| anyhow!("not an ogg/opus file: {e}"))?;
     let channels = r.head().channel_count as usize;
-    let mut dec = OpusDecoder::new(RATE, channels).map_err(|e| anyhow!("{e}"))?;
-    let mut trim = Trim::new(r.head(), RATE, channels).map_err(|e| anyhow!("{e}"))?;
+    let mut dec = OpusDecoder::new(rate, channels).map_err(|e| anyhow!("{e}"))?;
+    let mut trim = Trim::new(r.head(), rate, channels).map_err(|e| anyhow!("{e}"))?;
     let mut out = Vec::new();
     let mut buf = vec![0f32; 5760 * channels];
     while let Some(p) = r.read_packet().map_err(|e| anyhow!("{e}"))? {
         let n = dec.decode(&p.data, 5760, &mut buf).map_err(|e| anyhow!("{e}"))?;
         let kept = trim.keep(&p, &buf[..n * channels]);
-        for frame in kept.chunks(channels) {
-            let m = frame.iter().sum::<f32>() / channels as f32;
-            out.push((m.clamp(-1.0, 1.0) * 32767.0) as i16);
-        }
+        out.extend_from_slice(kept);
     }
-    Ok(out)
+    Ok((out, channels))
 }
 
 /// Lets the call engine play phones that send plain Opus instead of WhatsApp's own codec.

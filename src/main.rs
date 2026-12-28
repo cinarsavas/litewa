@@ -4,6 +4,8 @@
 
 mod audio;
 mod dsp;
+#[cfg_attr(not(windows), path = "mf_none.rs")]
+mod mf;
 mod player;
 mod sound;
 mod backend;

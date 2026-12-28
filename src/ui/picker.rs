@@ -833,7 +833,7 @@ impl App {
                 if what == 0 {
                     make = true;
                 } else if what == 3 {
-                    if let Some(src) = rfd::FileDialog::new().add_filter("GIFs and videos", &["gif", "webp", "mp4", "mov", "m4v", "3gp"]).pick_file() {
+                    if let Some(src) = rfd::FileDialog::new().add_filter("GIFs and videos", &media::pictures_and_videos()).pick_file() {
                         let mut sm = sticker_maker::StickerMaker::new();
                         sm.open(src, self.repaint_fn());
                         self.sticker_maker = Some(sm);
@@ -1094,6 +1094,7 @@ impl App {
                         if frac > 0.0 {
                             p.seek(frac);
                         }
+                        self.sticker_player = None;
                         self.player = Some(p);
                     }
                     Err(e) => self.toast(format!("Playback: {e:#}")),

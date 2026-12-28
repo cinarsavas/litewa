@@ -4,8 +4,7 @@ use super::*;
 use crate::player::VideoPlayer;
 
 pub(super) fn is_video(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    p.ends_with(".mp4") || p.ends_with(".m4v") || p.ends_with(".mov") || p.ends_with(".3gp")
+    crate::player::ends_in(std::path::Path::new(path), &crate::player::VIDEOS)
 }
 
 impl App {

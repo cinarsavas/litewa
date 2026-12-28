@@ -113,7 +113,12 @@ impl Edit {
     }
 }
 
+/// Any picture, upright: our own readers first, then what Windows knows (HEIC, AVIF…).
 pub(crate) fn load_picture(bytes: &[u8]) -> Option<RgbaImage> {
+    own_picture(bytes).or_else(|| crate::mf::picture(bytes).ok())
+}
+
+fn own_picture(bytes: &[u8]) -> Option<RgbaImage> {
     use image::ImageDecoder;
     let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     r.no_limits();
@@ -145,6 +150,14 @@ fn prepare(path: &std::path::Path, edit: &Edit, edited_at: Vec2, hd: bool) -> an
     Ok(to)
 }
 
+/// Files that are photos; the later ones are read by Windows.
+const PHOTOS: [&str; 12] = ["jpg", "jpeg", "jfif", "png", "webp", "bmp", "heic", "heif", "hif", "avif", "tif", "tiff"];
+
+/// For "open file" windows: everything LiteWA can show.
+pub(crate) fn pictures_and_videos() -> Vec<&'static str> {
+    PHOTOS.iter().chain([&"gif"]).chain(&crate::player::VIDEOS).copied().collect()
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum What {
     Photo,
@@ -153,10 +166,12 @@ enum What {
 }
 
 fn what_is(p: &std::path::Path) -> What {
-    match p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default().as_str() {
-        "jpg" | "jpeg" | "png" | "webp" | "bmp" | "jfif" => What::Photo,
-        "mp4" | "mov" | "m4v" | "3gp" | "mkv" | "webm" => What::Video,
-        _ => What::File,
+    if crate::player::ends_in(p, &PHOTOS) {
+        What::Photo
+    } else if crate::player::ends_in(p, &crate::player::VIDEOS) {
+        What::Video
+    } else {
+        What::File
     }
 }
 
@@ -645,7 +660,7 @@ impl App {
 
     pub(super) fn pick_media(&mut self) {
         if let Some(files) = rfd::FileDialog::new()
-            .add_filter("Photos & videos", &["jpg", "jpeg", "jfif", "png", "webp", "gif", "bmp", "mp4", "mov", "m4v", "3gp", "mkv", "webm"])
+            .add_filter("Photos & videos", &pictures_and_videos())
             .add_filter("All files", &["*"])
             .pick_files()
         {

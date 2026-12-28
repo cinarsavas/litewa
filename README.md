@@ -62,6 +62,7 @@ Pick, paste or drop photos and they fill the chat, with the message box as their
 - **Draw** with a pen, highlighter or neon, and add arrows and shapes.
 - **Blur or pixelate** faces, numbers and anything else that's private.
 - **Text** in nine fonts, **emoji** (your own images too), **stickers** and **filters**.
+- **iPhone photos (HEIC)** and AVIF work like any other.
 - Send several at once, in HD or standard quality, or as view once. Everything can be undone.
 
 ### Stickers, made by you
@@ -80,6 +81,7 @@ Pick, paste or drop photos and they fill the chat, with the message box as their
 | | |
 |---|---|
 | **Messages** | Text, photos, videos, documents, GIFs, polls, events, contacts, link previews, replies, reactions, edits, deletes, view once, disappearing, pinned and starred messages, photo albums |
+| **Video formats** | H.264, HEVC, AV1, VP9, VP8, MPEG and WMV, in MP4, MKV, WebM, AVI, MOV and more, with the codecs Windows has. Videos phones can't play are converted when you send them |
 | **Voice messages** | Their real sound wave, 1×, 1.5× and 2× speed, and jumping to any spot. LiteWA can turn them into text on your PC |
 | **Calls** | Voice and video, one to one and in groups, with screen sharing, echo cancellation and noise removal. Group calls are new and lightly tested |
 | **Read receipts that work** | Chats you read on your phone are read here too. In groups, ticks go blue once everyone has read a message, and **Message info** shows who and when |
@@ -172,6 +174,8 @@ LiteWA has no telemetry, account or server of its own. It talks to WhatsApp and 
 **My friend doesn't see my sticker with sound.** WhatsApp introduced these in late 2026 and is still handing them out. Ask them to update WhatsApp, or send the sticker without the sound.
 
 **The other side of a call is silent.** Update to 0.10.1 or newer: older versions dropped the voice on weak connections and with a camera on.
+
+**A video says a codec is missing.** LiteWA uses the codecs Windows has. HEVC, AV1 and VP9 are extensions in the Microsoft Store that many PCs already have. Until then the video opens in your own player.
 
 **The notification sound didn't play.** Check **Settings → Sounds**. If it still happens, `litewa.log` has a line starting with `sound:` saying why.
 

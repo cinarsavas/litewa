@@ -1,4 +1,14 @@
-# LiteWA 0.11.1
+# LiteWA 0.12.0
+
+- **Plays nearly every video:** HEVC (H.265), AV1, VP9, VP8, MPEG and WMV, in MKV, WebM, AVI, MOV, TS and more, right in LiteWA. It uses the codecs Windows has, so the download stays the same size. If Windows is missing one, LiteWA names it and opens the video in your own player.
+- **Videos you send play on every phone.** What WhatsApp can't play is turned into H.264 and AAC first; MP4s that are fine already are sent untouched. If a video can't be converted it goes as a file.
+- **The sound of TikTok videos is right.** Many of them use a high-efficiency kind of AAC that LiteWA played at double speed, also on stickers. Picture and sound also start exactly together now.
+- **Sounds on stickers are in full quality:** stereo at 48 kHz instead of phone-call quality.
+- **More sounds:** WMA, AMR, AIFF, Apple Lossless and the sound of any video, for stickers and your own ringtones. WAV and FLAC are sent as AAC, so they play in the chat.
+- **iPhone photos (HEIC) and AVIF** can be edited, sent and made into stickers.
+- Moving stickers can be made from all these videos too.
+
+New in 0.11.1:
 
 - **Bold, italic, strikethrough and code work across several words**, the way WhatsApp does it: `*two words*`, `_so is this_`, nested ones, and code blocks. Signs in web addresses and in things like `2*3*4` are left alone.
 - **Windows are no longer covered by the chat's own bars.** In a short window the top and bottom bars were drawn over the edges of the sticker maker, polls, forwarding and others.

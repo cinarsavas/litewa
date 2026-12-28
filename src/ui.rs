@@ -432,6 +432,7 @@ pub struct App {
     sticker_maker: Option<sticker_maker::StickerMaker>,
     /// a sticker in a chat whose sound is being fetched
     sound_wait: Option<String>,
+    sticker_player: Option<crate::player::SoundPlayer>,
     #[cfg(feature = "demo")]
     demo_reload: Option<Moment>,
     focus_composer: bool,
@@ -833,6 +834,7 @@ impl App {
             attach_dialog_state: attach::AttachDialog::None,
             sticker_maker: None,
             sound_wait: None,
+            sticker_player: None,
             #[cfg(feature = "demo")]
             demo_reload: None,
             focus_composer: false,
@@ -1626,6 +1628,9 @@ impl eframe::App for App {
         if self.statuses_dirty {
             self.statuses = db::list_statuses(&self.db, now()).unwrap_or_default();
             self.statuses_dirty = false;
+        }
+        if self.sticker_player.as_ref().is_some_and(|p| p.finished()) {
+            self.sticker_player = None;
         }
         if self.player.as_ref().is_some_and(|p| p.finished()) {
             self.player = None;

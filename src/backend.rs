@@ -19,7 +19,7 @@ use whatsapp_rust::wacore::download::MediaType;
 use whatsapp_rust::wacore::types::presence::{ChatPresence, ReceiptType};
 use whatsapp_rust::wacore::types::call::{CallAction, IncomingCall};
 use whatsapp_rust::voip::CallHandle;
-use crate::{audio, video, voice};
+use crate::{audio, player, video, voice};
 #[path = "extras.rs"]
 mod extras;
 pub use extras::GroupEdit;
@@ -2233,6 +2233,27 @@ async fn send_new_sticker(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: Option<Str
     Ok(())
 }
 
+/// A picture from the start of a video, so there's something to see before it's downloaded:
+/// small JPEG, size and length.
+async fn video_still(p: PathBuf) -> Option<(Vec<u8>, u32, u32, f64)> {
+    tokio::task::spawn_blocking(move || {
+        let secs = player::video_info(&p).ok()?.0;
+        let (img, _) = player::frames(&p, 0.0, 0.1, 10.0, 1280).ok()?.into_iter().next()?;
+        let (w, h) = img.dimensions();
+        let mut out = Vec::new();
+        let small = image::DynamicImage::ImageRgba8(img).thumbnail(160, 160).to_rgb8();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 65).encode_image(&small).ok()?;
+        Some((out, w, h, secs))
+    })
+    .await
+    .ok()?
+}
+
+/// Sounds phones play as they are.
+fn sound_ready(p: &Path) -> bool {
+    player::ends_in(p, &["mp3", "ogg", "opus", "oga", "amr", "aac"]) || (player::ends_in(p, &["m4a"]) && std::fs::read(p).is_ok_and(|b| b.windows(4).any(|w| w == b"mp4a")))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: PathBuf, caption: String, view_once: bool, reply_to: Option<String>, mentions: Vec<String>) -> Result<()> {
     let timer = crate::db_extra::timer(&ctx.db.lock(), &chat);
@@ -2250,10 +2271,49 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
         Some(q) => db::set_quote(&ctx.db.lock(), &chat, tmp, &q.id, &q.sender, &q.text, false),
         None => Ok(()),
     };
+    // videos and sounds other phones may not play become H.264 and AAC first
+    let video = player::ends_in(&path, &player::VIDEOS);
+    let sound = player::ends_in(&path, &player::SOUNDS);
+    let mut path = path;
+    let mut still = if video { video_still(path.clone()).await } else { None };
+    let mut shown: Option<String> = None;
+    let mut as_file = false;
+    let p = path.clone();
+    if (video || sound) && !tokio::task::spawn_blocking(move || if video { player::phone_ready(&p) } else { sound_ready(&p) }).await? {
+        if video {
+            // it's in the chat right away, however long that takes
+            let tmp = insert_pending(ctx, &chat, if view_once { "vo_video" } else { "video" }, &caption, still.as_ref().map(|s| s.0.as_slice()), Some(&path.to_string_lossy()), None)?;
+            quoted(&tmp)?;
+            shown = Some(tmp);
+        }
+        let (from, name) = (path.clone(), path.file_stem().map(|n| sanitize(&n.to_string_lossy())).unwrap_or_else(|| "video".into()));
+        let done = tokio::task::spawn_blocking(move || {
+            let dir = std::env::temp_dir().join("LiteWA").join("sending");
+            std::fs::create_dir_all(&dir)?;
+            let to = dir.join(format!("{name}-{}.{}", chrono::Utc::now().timestamp_millis(), if video { "mp4" } else { "m4a" }));
+            let t = std::time::Instant::now();
+            crate::mf::convert(&from, &to, 1280, &AtomicBool::new(false), &|_| {}).inspect_err(|_| {
+                let _ = std::fs::remove_file(&to);
+            })?;
+            log::info!("converted for sending in {:.1?}", t.elapsed());
+            anyhow::Ok(to)
+        })
+        .await?;
+        match done {
+            Ok(p) => path = p,
+            Err(e) => {
+                // it still arrives, as a file to open with something else
+                log::warn!("sending {} as a file: {e:#}", path.display());
+                ctx.send(UiEvent::Toast(format!("This {} couldn't be converted ({e}), so it goes as a file.", if video { "video" } else { "sound" })));
+                as_file = true;
+                still = None;
+            }
+        }
+    }
     let data = tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))?;
     let mime = mime_guess::from_path(&path).first_or_octet_stream().essence_str().to_string();
     let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-    let is_image = matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp");
+    let is_image = !as_file && matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp");
     let to: Jid = chat.parse().map_err(|e| anyhow!("bad jid: {e:?}"))?;
 
     // Keep a local copy so our own bubble can show the full file without re-downloading.
@@ -2297,27 +2357,21 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
         let res = client.send_message(to, msg).await;
         finish_pending(ctx, &chat, &tmp, res.as_ref().ok().map(|r| r.message_id.as_str()))?;
         res.map_err(|e| anyhow!("send failed: {e}"))?;
-    } else if mime.starts_with("video/") || mime.starts_with("audio/") {
-        let is_video = mime.starts_with("video/");
+    } else if !as_file && (video || sound) {
+        let is_video = video;
+        let mime = if video { "video/mp4".to_string() } else if mime == "audio/m4a" || mime == "audio/x-m4a" { "audio/mp4".into() } else { mime };
         let kind = if is_video { if view_once { "vo_video" } else { "video" } } else { "audio" };
-        // a still from the start, so there's something to see before it's downloaded
-        let still = if is_video {
-            let p = path.clone();
-            tokio::task::spawn_blocking(move || {
-                let secs = crate::player::video_info(&p).ok()?.0;
-                let (img, _) = crate::player::frames(&p, 0.0, 0.1, 10.0, 1280).ok()?.into_iter().next()?;
-                let (w, h) = img.dimensions();
-                let mut out = Vec::new();
-                let small = image::DynamicImage::ImageRgba8(img).thumbnail(160, 160).to_rgb8();
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 65).encode_image(&small).ok()?;
-                Some((out, w, h, secs))
-            })
-            .await?
-        } else {
-            None
+        let tmp = match shown.take() {
+            Some(t) => {
+                db::set_media_path(&ctx.db.lock(), &chat, &t, &local_s)?;
+                t
+            }
+            None => {
+                let t = insert_pending(ctx, &chat, kind, &caption, still.as_ref().map(|s| s.0.as_slice()), Some(&local_s), None)?;
+                quoted(&t)?;
+                t
+            }
         };
-        let tmp = insert_pending(ctx, &chat, kind, &caption, still.as_ref().map(|s| s.0.as_slice()), Some(&local_s), None)?;
-        quoted(&tmp)?;
         let len = data.len() as u64;
         let up = match client.upload(data, if is_video { MediaType::Video } else { MediaType::Audio }, Default::default()).await {
             Ok(u) => u,
@@ -2372,8 +2426,19 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
         res.map_err(|e| anyhow!("send failed: {e}"))?;
     } else {
         let label = if caption.is_empty() { file_name.clone() } else { format!("{file_name}\n{caption}") };
-        let tmp = insert_pending(ctx, &chat, "document", &label, None, Some(&local_s), None)?;
-        quoted(&tmp)?;
+        let tmp = match shown.take() {
+            Some(t) => {
+                // it was shown as a video so far
+                ctx.db.lock().execute("UPDATE messages SET kind = 'document', text = ?3, thumb = NULL, media_path = ?4 WHERE chat = ?1 AND id = ?2", rusqlite::params![chat, t, label, local_s])?;
+                ctx.send(UiEvent::ChatChanged(chat.clone()));
+                t
+            }
+            None => {
+                let t = insert_pending(ctx, &chat, "document", &label, None, Some(&local_s), None)?;
+                quoted(&t)?;
+                t
+            }
+        };
         let len = data.len() as u64;
         let up = match client.upload(data, MediaType::Document, Default::default()).await {
             Ok(u) => u,

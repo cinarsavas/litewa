@@ -105,7 +105,7 @@ impl App {
             }
             2 => self.attach_dialog_state = AttachDialog::Camera(None, None),
             3 => {
-                if let Some(files) = rfd::FileDialog::new().add_filter("Audio", &["mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"]).pick_files() {
+                if let Some(files) = rfd::FileDialog::new().add_filter("Audio", &crate::player::SOUNDS).pick_files() {
                     for path in files {
                         let _ = self.cmd.send(Cmd::SendFile { chat: chat.to_string(), path, caption: String::new(), view_once: false, reply_to: None, mentions: vec![] });
                     }
