@@ -25,34 +25,80 @@
 
 > **Unofficial.** LiteWA isn't made, approved or supported by WhatsApp or Meta. It links to your account as a *linked device* (like WhatsApp Web) through the open-source [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) library. Unofficial clients are against WhatsApp's terms, and accounts using them can be restricted. **Use it at your own risk**, preferably not on an account you can't afford to lose.
 
+**[Download](../../releases/latest)** · [What it does](#what-it-does) · [Styles](#styles) · [Install](#install) · [Shortcuts](#keyboard-shortcuts) · [Your data](#your-data) · [FAQ](#faq)
+
+## It moves
+
+Everything runs on springs, in step with your monitor at 60, 144, 180 or 240 Hz.
+
+<p align="center">
+  <img src="docs/screenshots/send.gif" width="760" alt="A typed message lifts out of the message box and becomes a bubble">
+</p>
+
+| | | |
+|:-:|:-:|:-:|
+| <img src="docs/screenshots/photo.gif" alt="A photo shrinks from the editor into its bubble in the chat"><br>Photos fly into the chat | <img src="docs/screenshots/menu.gif" alt="The attach menu pours out of its button and flows back"><br>Menus pour out of what you click | <img src="docs/screenshots/moving-sticker.gif" alt="A cat sticker wobbles while its text swings"><br>Your stickers can move too |
+
+There are eight sending animations to pick from. If your PC is slow, you can turn each effect down or off.
+
 ## Why LiteWA
 
 - **Native and light.** A Rust app drawn with [egui](https://github.com/emilk/egui) on the GPU. It only redraws when something changes, so an idle window costs nothing.
 - **No install, no browser.** One `.exe`. Your phone stays the main device; LiteWA is a linked device, like WhatsApp Web.
 - **End-to-end encrypted.** Messages are encrypted with the Signal protocol, as in the official apps. Everything is stored on your PC.
 - **Yours to style.** Nine complete styles, each in dark and light, plus wallpapers, accent colours, fonts, emoji sets and sounds.
-- **Smooth.** Spring animations in step with your monitor's refresh rate, and real liquid glass, with a switch for each effect if your PC is slow.
 
-## Features
+## What it does
+
+### Photos, edited before they go
+
+<p align="center">
+  <img src="docs/screenshots/editor.png" width="820" alt="The photo editor with text and a neon circle drawn on a photo">
+</p>
+
+Pick, paste or drop photos and they fill the chat, with the message box as their caption.
+
+- **Crop, rotate, straighten, mirror.** Free or in fixed shapes like 1:1 and 16:9.
+- **Draw** with a pen, highlighter or neon, and add arrows and shapes.
+- **Blur or pixelate** faces, numbers and anything else that's private.
+- **Text** in nine fonts, **emoji** (your own images too), **stickers** and **filters**.
+- Send several at once, in HD or standard quality, or as view once. Everything can be undone.
+
+### Stickers, made by you
+
+<p align="center">
+  <img src="docs/screenshots/sticker-maker.png" width="760" alt="The sticker maker with a cut-out cat that wobbles">
+</p>
+
+- **From photos, GIFs and videos.** The subject is cut out for you, in videos too, on your own PC. A magic eraser, a lasso and brushes do the fine work.
+- **Text, emoji, drawings and shapes**, coloured outlines, shadows, filters, and round, heart or star stickers.
+- **Moving stickers.** Trim a video, change its speed or loop it back and forth, or make a still picture shake, bounce or spin. Up to 30 seconds; WhatsApp recommends 10, and longer ones get softer to fit its 500 KB.
+- **Stickers with sound.** Record your voice or use any sound, and tap a sticker in a chat to hear it. WhatsApp is still rolling this out, so people on older versions may not see these.
+
+### Chats and calls
 
 | | |
 |---|---|
-| **Messages** | Text, photos (crop, draw, write, blur and filter them before sending), videos, voice notes (real sound wave, 1×/1.5×/2×, seekable), documents, stickers and GIFs (animated), polls, link previews, replies, reactions, edits, deletes, view-once, disappearing messages, pinned messages, starred messages, photo albums |
-| **Read receipts that work** | Ticks go blue in groups only once everyone has read it. **Message info** shows who it was delivered to and read by, with times |
-| **Chats & groups** | Create and manage groups (members, admins, invite links), mute, archive, pin, block, export to .txt, pop a chat out into a small always-on-top window |
-| **Emoji & stickers** | A picker with frequently used emoji (from what you really send), skin tones and search, plus sticker favourites, recents and packs. Import sticker packs, use your own emoji images (on photos too), or **turn a colour emoji font into your emoji** (e.g. Apple Color Emoji) |
-| **Sticker maker** | From photos, GIFs and videos: automatic cut-out, magic eraser, lasso, text in nine fonts, emoji, drawings, shapes, outlines, shadows and filters. Stickers can move, and carry your voice or any sound |
-| **Organise** | Chat folders, scheduled messages, reminders, quick replies (`/shortcut` + Tab), compact mode, a bubble colour per chat |
-| **Look** | 9 styles (below), accent colours with a colour picker, wallpapers for the app and per chat (fit, blur, dim), separate fonts for app text, messages and names |
-| **Sounds** | 10 message sounds, 10 ringtones, or your own files (mp3, wav, ogg, flac, m4a) |
-| **Everyday stuff** | Paste images and files with <kbd>Ctrl</kbd>+<kbd>V</kbd>, drag & drop, Turkish + English spell check, a photo viewer with zoom/rotate/save, full-text search, notifications that skip messages you've already read on your phone |
-| **Calls** | Voice and video, 1:1 and in groups, screen sharing, echo cancellation and noise removal |
-| **Text helpers** | Voice messages to text on your PC; optional chat summaries and translation with Claude (your own API key) |
-| **Privacy** | Choose when you appear online (window focused / app open / never), WhatsApp's privacy settings, an optional PIN lock, multiple accounts |
+| **Messages** | Text, photos, videos, documents, GIFs, polls, events, contacts, link previews, replies, reactions, edits, deletes, view once, disappearing, pinned and starred messages, photo albums |
+| **Voice messages** | Their real sound wave, 1×, 1.5× and 2× speed, and jumping to any spot. LiteWA can turn them into text on your PC |
+| **Calls** | Voice and video, one to one and in groups, with screen sharing, echo cancellation and noise removal. Group calls are new and lightly tested |
+| **Read receipts that work** | Chats you read on your phone are read here too. In groups, ticks go blue once everyone has read a message, and **Message info** shows who and when |
+| **Groups** | Create and manage them: members, admins, invite links. Mute, archive, pin, block, or export a chat to .txt |
+| **Emoji & stickers** | Emoji you really use come first, with skin tones and search. Sticker favourites, recents and packs. Use your own emoji images, or **turn a colour emoji font into your emoji** (like Apple Color Emoji) |
+
+### Everyday help
+
+| | |
+|---|---|
+| **Organise** | Chat folders, scheduled messages, reminders, quick replies (`/shortcut` + Tab), compact mode, a bubble colour per chat, and a small always-on-top window for one chat |
+| **Find and write** | Full-text search, Turkish and English spell check, paste and drag & drop for pictures and files, a photo viewer with zoom, rotate and save |
+| **Claude, if you want it** | Chat summaries and translation with your own Anthropic API key. Off by default |
+| **Look and sound** | Accent colours, wallpapers for the app and per chat, separate fonts for app, messages and names, 10 message sounds and 10 ringtones, or your own files |
+| **Privacy** | Choose when you appear online, change WhatsApp's privacy settings, lock LiteWA with a PIN, use several accounts |
 
 <p align="center">
-  <img src="docs/screenshots/picker.png" width="49%" alt="Emoji and sticker picker">
-  <img src="docs/screenshots/settings.png" width="34%" alt="Settings">
+  <img src="docs/screenshots/picker.png" width="52%" alt="Emoji and sticker picker">
+  <img src="docs/screenshots/settings.png" width="23%" alt="Settings">
 </p>
 
 ## Styles
@@ -91,6 +137,16 @@ Windows SmartScreen may warn about a new, unsigned app: click **More info → Ru
 | Show / hide LiteWA from anywhere | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> |
 | Reply | double-click a message, or swipe right on a touchpad |
 
+In the photo editor and sticker maker:
+
+| | |
+|---|---|
+| Undo / redo | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> |
+| Copy / delete the selected item | <kbd>Ctrl</kbd>+<kbd>D</kbd> / <kbd>Del</kbd> |
+| Nudge it | arrow keys, with <kbd>Shift</kbd> for bigger steps |
+| Bigger, smaller / turn | mouse wheel / <kbd>Shift</kbd> + wheel |
+| Bring forward / send back | <kbd>Ctrl</kbd>+<kbd>↑</kbd> / <kbd>↓</kbd> |
+
 Right-click a message to react, reply, forward, copy, pin, star, see its info or set a reminder. Right-click the send button to schedule a message.
 
 ## Your data
@@ -113,6 +169,10 @@ LiteWA has no telemetry, account or server of its own. It talks to WhatsApp and 
 
 **It's slow on my PC.** Open **Settings → Speed**: turn off *Real glass*, set animations to *Reduced* or *Off*, and turn off animated stickers.
 
+**My friend doesn't see my sticker with sound.** WhatsApp introduced these in late 2026 and is still handing them out. Ask them to update WhatsApp, or send the sticker without the sound.
+
+**The other side of a call is silent.** Update to 0.10.1 or newer: older versions dropped the voice on weak connections and with a camera on.
+
 **The notification sound didn't play.** Check **Settings → Sounds**. If it still happens, `litewa.log` has a line starting with `sound:` saying why.
 
 **Can I use two WhatsApp accounts?** Yes: **Settings → Accounts**. Each account opens in its own window.
@@ -127,7 +187,7 @@ cargo run --release              # build and run
 cargo build --profile dist       # the slower, fully optimised build used for releases
 ```
 
-`vendor/` holds lightly patched copies of `whatsapp-rust`, `wacore` and `waproto` (favourite-sticker sync, call voice, stickers with sound); Cargo picks them up automatically. Releases are cross-compiled from Linux with MinGW (`x86_64-pc-windows-gnu`); `build.rs` embeds the icon and links the C++ runtime statically, so the `.exe` needs no extra DLLs. `publish.ps1` creates a GitHub release with the `.exe` attached.
+`vendor/` holds lightly patched copies of `whatsapp-rust`, `wacore` and `waproto` (favourite-sticker sync, call voice, stickers with sound); Cargo picks them up automatically. Releases are built on Windows with the C runtime linked in (`RUSTFLAGS="-C target-feature=+crt-static"`), so the `.exe` needs no extra DLLs. `publish.ps1` creates a GitHub release with the `.exe` attached.
 
 ## Credits and license
 
