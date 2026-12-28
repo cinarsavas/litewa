@@ -1262,6 +1262,79 @@ pub(super) fn append_emoji(ui: &egui::Ui, job: &mut egui::text::LayoutJob, e: &s
     job.append(e, 0.0, f);
 }
 
+const BOLD: u8 = 1;
+const ITALIC: u8 = 2;
+const STRIKE: u8 = 4;
+const MONO: u8 = 8;
+/// a formatting sign itself: not shown
+const HIDDEN: u8 = 16;
+
+/// WhatsApp's formatting, for every byte of the text: *bold*, _italic_, ~strike~, `mono` and
+/// ```blocks```. A pair works on one line, around any number of words, when it hugs them and
+/// doesn't sit inside a word (so 2*3*4, snake_case and web addresses stay as they are).
+fn marks(text: &str) -> Vec<u8> {
+    let mut m = vec![0u8; text.len()];
+    if !text.contains(['*', '_', '~', '`']) {
+        return m;
+    }
+    // code first: signs inside it mean nothing
+    let mut code = vec![false; text.len()];
+    let mut at = 0;
+    while let Some(o) = text[at..].find("```").map(|x| x + at) {
+        let Some(c) = text[o + 3..].find("```").map(|x| x + o + 3) else { break };
+        if !text[o + 3..c].trim().is_empty() {
+            m[o..c + 3].fill(MONO);
+            m[o..o + 3].fill(HIDDEN);
+            m[c..c + 3].fill(HIDDEN);
+            code[o..c + 3].fill(true);
+        }
+        at = c + 3;
+    }
+    // signs in web addresses belong to them
+    let mut start = None;
+    for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(s)) => {
+                if link_target(&text[s..i]).is_some() {
+                    code[s..i].fill(true);
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    for (sign, style) in [('`', MONO), ('*', BOLD), ('_', ITALIC), ('~', STRIKE)] {
+        let mut open: Option<usize> = None;
+        for (i, c) in text.char_indices() {
+            if c == '\n' {
+                open = None;
+            }
+            if c != sign || code[i] {
+                continue;
+            }
+            let before = text[..i].chars().next_back();
+            let after = text[i + 1..].chars().next();
+            let outside = |c: Option<char>| c.is_none_or(|c| !c.is_alphanumeric());
+            let hugs = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace() && c != sign);
+            match open {
+                Some(o) if hugs(before) && outside(after) && text[o + 1..i].chars().any(|c| c != sign) => {
+                    m[o + 1..i].iter_mut().for_each(|b| *b |= style);
+                    m[o] = HIDDEN;
+                    m[i] = HIDDEN;
+                    if style == MONO {
+                        code[o..=i].fill(true);
+                    }
+                    open = None;
+                }
+                None if outside(before) && hugs(after) => open = Some(i),
+                _ => {}
+            }
+        }
+    }
+    m
+}
+
 pub(crate) fn rich_job(ui: &egui::Ui, text: &str, size: f32, esz: f32, color: Color32, wrap: f32) -> RichJob {
     use egui::text::{LayoutJob, TextFormat};
     let mut emoji: Vec<(usize, String)> = vec![];
@@ -1269,16 +1342,35 @@ pub(crate) fn rich_job(ui: &egui::Ui, text: &str, size: f32, esz: f32, color: Co
     job.wrap.max_width = wrap;
     let mut links = vec![];
     let base = TextFormat { font_id: msgf(size), color, ..Default::default() };
+    let bold = FontId::new(size, egui::FontFamily::Name("bold".into()));
+    let marks = marks(text);
+    let styled = |m: u8| {
+        let mut f = base.clone();
+        if m & BOLD != 0 {
+            f.font_id = bold.clone();
+        }
+        if m & MONO != 0 {
+            f.font_id = FontId::monospace(size * 0.92);
+        }
+        f.italics = m & ITALIC != 0;
+        if m & STRIKE != 0 {
+            f.strikethrough = Stroke::new(1.0, color);
+        }
+        f
+    };
     let mut chars_so_far = 0usize;
     // tokens: whitespace-separated, keeping the whitespace
     let mut i = 0;
-    let b = text;
-    while i < b.len() {
-        let rest = &b[i..];
+    while i < text.len() {
+        if marks[i] & HIDDEN != 0 {
+            i += 1; // (the signs are one byte each)
+            continue;
+        }
+        let rest = &text[i..];
         let ws_len = rest.len() - rest.trim_start().len();
         if ws_len > 0 {
             let ws = &rest[..ws_len];
-            job.append(ws, 0.0, base.clone());
+            job.append(ws, 0.0, styled(marks[i]));
             chars_so_far += ws.chars().count();
             i += ws_len;
             continue;
@@ -1291,52 +1383,103 @@ pub(crate) fn rich_job(ui: &egui::Ui, text: &str, size: f32, esz: f32, color: Co
         } else {
             rest.find(char::is_whitespace).unwrap_or(rest.len())
         };
-        let word = &rest[..end];
-        let mut fmt = base.clone();
-        let mut shown = word;
-        if mention && !word[1..].contains('@') {
-            fmt.color = READ_BLUE();
-            fmt.font_id = FontId::new(size, egui::FontFamily::Name("bold".into()));
-        } else if let Some(url) = link_target(word) {
-            fmt.color = READ_BLUE();
-            fmt.underline = Stroke::new(1.0, READ_BLUE());
-            let n = word.chars().count();
-            links.push((chars_so_far..chars_so_far + n, url));
-        } else if word.len() > 2 {
-            // *bold*  _italic_  ~strike~  `mono`
-            let (f, l) = (word.chars().next().unwrap_or(' '), word.chars().last().unwrap_or(' '));
-            if f == l && "*_~`".contains(f) {
-                shown = &word[f.len_utf8()..word.len() - l.len_utf8()];
-                match f {
-                    '*' => fmt.font_id = FontId::new(size, egui::FontFamily::Name("bold".into())),
-                    '_' => fmt.italics = true,
-                    '~' => fmt.strikethrough = Stroke::new(1.0, color),
-                    _ => fmt.font_id = FontId::monospace(size * 0.92),
-                }
+        // what's shown of it, in pieces of one style each
+        let mut pieces: Vec<(u8, String)> = vec![];
+        for (k, c) in rest[..end].char_indices() {
+            let m = marks[i + k];
+            if m & HIDDEN != 0 {
+                continue;
             }
-        }
-        if shown.chars().any(|c| (c as u32) >= 0x2190) {
-            let mut run = String::new();
-            for g in shown.graphemes(true) {
-                if maybe_emoji(g) {
-                    if !run.is_empty() {
-                        job.append(&std::mem::take(&mut run), 0.0, fmt.clone());
-                    }
-                    emoji.push((chars_so_far, g.to_string()));
-                    append_emoji(ui, &mut job, g, &fmt, esz);
-                } else {
-                    run.push_str(g);
-                }
-                chars_so_far += g.chars().count();
+            match pieces.last_mut() {
+                Some(p) if p.0 == m => p.1.push(c),
+                _ => pieces.push((m, c.to_string())),
             }
-            if !run.is_empty() {
-                job.append(&run, 0.0, fmt);
-            }
-        } else {
-            job.append(shown, 0.0, fmt);
-            chars_so_far += shown.chars().count();
         }
         i += end;
+        let word: String = pieces.iter().map(|p| p.1.as_str()).collect();
+        let named = mention && !word[1..].contains('@');
+        let url = if named { None } else { link_target(&word) };
+        if let Some(url) = &url {
+            links.push((chars_so_far..chars_so_far + word.chars().count(), url.clone()));
+        }
+        for (m, shown) in pieces {
+            let mut fmt = styled(m);
+            if named {
+                fmt.color = READ_BLUE();
+                fmt.font_id = bold.clone();
+            } else if url.is_some() {
+                fmt.color = READ_BLUE();
+                fmt.underline = Stroke::new(1.0, READ_BLUE());
+            }
+            if shown.chars().any(|c| (c as u32) >= 0x2190) {
+                let mut run = String::new();
+                for g in shown.graphemes(true) {
+                    if maybe_emoji(g) {
+                        if !run.is_empty() {
+                            job.append(&std::mem::take(&mut run), 0.0, fmt.clone());
+                        }
+                        emoji.push((chars_so_far, g.to_string()));
+                        append_emoji(ui, &mut job, g, &fmt, esz);
+                    } else {
+                        run.push_str(g);
+                    }
+                    chars_so_far += g.chars().count();
+                }
+                if !run.is_empty() {
+                    job.append(&run, 0.0, fmt);
+                }
+            } else {
+                job.append(&shown, 0.0, fmt);
+                chars_so_far += shown.chars().count();
+            }
+        }
     }
     RichJob { job, links, emoji }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    /// The text as shown, with b i s m around the styled parts.
+    fn shown(t: &str) -> String {
+        let m = marks(t);
+        let mut out = String::new();
+        let mut on = 0;
+        for (i, c) in t.char_indices() {
+            if m[i] & HIDDEN != 0 {
+                continue;
+            }
+            if m[i] != on {
+                out += &format!("<{}>", [(BOLD, "b"), (ITALIC, "i"), (STRIKE, "s"), (MONO, "m")].iter().filter(|x| m[i] & x.0 != 0).map(|x| x.1).collect::<String>());
+                on = m[i];
+            }
+            out.push(c);
+        }
+        out
+    }
+
+    #[test]
+    fn formatting_like_whatsapp() {
+        for (t, want) in [
+            ("*two words* here", "<b>two words<> here"),
+            ("wow, *that view*!", "wow, <b>that view<>!"),
+            ("*one*", "<b>one"),
+            ("_a b_ ~c d~ `e *f*`", "<i>a b<> <s>c d<> <m>e *f*"),
+            ("*bold _both_*", "<b>bold <bi>both"),
+            ("(*çok güzel* 😍)", "(<b>çok güzel<> 😍)"),
+            ("*😍 wow*", "<b>😍 wow"),
+            ("```let a = *b*;\nx```", "<m>let a = *b*;\nx"),
+            // not formatting
+            ("2*3*4 and 5 * 6 * 7", "2*3*4 and 5 * 6 * 7"),
+            ("snake_case_name", "snake_case_name"),
+            ("* a list\n* of things", "* a list\n* of things"),
+            ("*open\nline*", "*open\nline*"),
+            ("** *** ____", "** *** ____"),
+            ("https://x.com/_a_/*b*", "https://x.com/_a_/*b*"),
+            ("*not closed", "*not closed"),
+        ] {
+            assert_eq!(shown(t), want, "{t}");
+        }
+    }
 }

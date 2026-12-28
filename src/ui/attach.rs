@@ -134,7 +134,7 @@ impl App {
             AttachDialog::None => keep = false,
             AttachDialog::Contact(search) => {
                 let list = db::contact_list(&self.db).unwrap_or_default();
-                egui::Window::new("Send contact").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                window(ctx, "send contact", "Send contact").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(search).hint_text("\u{E30C} Search").desired_width(320.0));
                     let q = db::fold(search);
                     scroller::elastic(ui, "attach_148", egui::ScrollArea::vertical().id_salt("attach_148").max_height(380.0), |area, ui| area.show(ui, |ui| {
@@ -162,7 +162,7 @@ impl App {
             }
             AttachDialog::Poll(p) => {
                 let mut send = false;
-                egui::Window::new("Create poll").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                window(ctx, "create poll", "Create poll").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     ui.label(RichText::new("Question").small().color(ACCENT()));
                     ui.add(egui::TextEdit::singleline(&mut p.question).hint_text("Ask a question").desired_width(340.0));
                     ui.add_space(6.0);
@@ -200,7 +200,7 @@ impl App {
             AttachDialog::Event(e) => {
                 let mut send = false;
                 let mut err = None;
-                egui::Window::new("Create event").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                window(ctx, "create event", "Create event").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     ui.add(egui::TextEdit::singleline(&mut e.name).hint_text("Event name").desired_width(340.0));
                     ui.add(egui::TextEdit::multiline(&mut e.description).hint_text("Description (optional)").desired_rows(2).desired_width(340.0));
                     ui.horizontal(|ui| {
@@ -237,7 +237,7 @@ impl App {
                     }
                 }
                 let mut shot = false;
-                egui::Window::new("Camera").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+                window(ctx, "camera", "Camera").open(&mut keep).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(Color32::from_rgb(0xf1, 0x5c, 0x6d)));
                         return;

@@ -1,4 +1,9 @@
-# LiteWA 0.11.0
+# LiteWA 0.11.1
+
+- **Bold, italic, strikethrough and code work across several words**, the way WhatsApp does it: `*two words*`, `_so is this_`, nested ones, and code blocks. Signs in web addresses and in things like `2*3*4` are left alone.
+- **Windows are no longer covered by the chat's own bars.** In a short window the top and bottom bars were drawn over the edges of the sticker maker, polls, forwarding and others.
+
+New in 0.11.0:
 
 - **Photos go through the message box, like on WhatsApp Web.** Pick, paste or drop them and they fill the chat, with your message box as the caption, small pictures to switch between and reorder, HD and view once. Photos and videos can answer a message now.
 - **Edit photos before sending:** crop, rotate, straighten and mirror; pens, highlighter and neon; blur or pixelate anything private; arrows and shapes; text in nine fonts; emoji and stickers; filters and light. With undo, and the arrow keys to nudge things.

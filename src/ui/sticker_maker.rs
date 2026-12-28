@@ -1112,7 +1112,7 @@ impl App {
         let side = (screen.height() - 236.0).min(screen.width() - 470.0).clamp(240.0, 500.0);
         let mut open = true;
         let mut finish = None;
-        egui::Window::new(RichText::new(format!("{}  Sticker maker", icons::STICKER)).font(bold(16.0))).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+        window(ctx, "sticker maker", RichText::new(format!("{}  Sticker maker", icons::STICKER)).font(bold(16.0))).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = if side < 440.0 { 0.0 } else { 3.0 };

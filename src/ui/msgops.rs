@@ -574,7 +574,7 @@ impl App {
         let mut open = true;
         let mut send = false;
         let chats: Vec<db::ChatRow> = self.chats.iter().filter(|c| !c.is_channel() && !c.is_community).cloned().collect();
-        egui::Window::new("Forward message")
+        window(ctx, "forward message", "Forward message")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -696,7 +696,7 @@ impl App {
         let Some((id, everyone)) = self.confirm_delete.clone() else { return };
         let Some(chat) = self.open.clone() else { return };
         let mut close = false;
-        egui::Window::new("Delete message?")
+        window(ctx, "delete message", "Delete message?")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)

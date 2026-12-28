@@ -371,3 +371,11 @@ pub(crate) fn labeled(icon: &str, text: &str) -> LayoutJob {
     j.append(text, 7.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(FontId::proportional(14.5), Color32::PLACEHOLDER) });
     j
 }
+
+/// A window over the chat. The chat's own bars are drawn after everything on egui's usual layer
+/// for windows, so ours are one layer higher.
+pub(crate) fn window<'a>(ctx: &egui::Context, id: &str, title: impl Into<egui::WidgetText>) -> egui::Window<'a> {
+    let id = egui::Id::unique(("window", id));
+    flow::dialog(ctx, id);
+    egui::Window::new(title).id(id).order(egui::Order::Foreground)
+}
