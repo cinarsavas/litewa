@@ -27,6 +27,9 @@ pub(crate) fn period() -> f32 {
     if p > 0.0 { p } else { 1.0 / 60.0 }
 }
 
+#[cfg(feature = "demo")]
+pub(crate) static SLOW: AtomicU32 = AtomicU32::new(1);
+
 /// Turns the times at which frames happen to start into the times at which they are shown.
 ///
 /// Windows wakes a program up a little early or late, so measured frame times wobble by a
@@ -106,6 +109,15 @@ impl Clock {
         }
         self.began = Some(std::time::Instant::now());
         let shown = self.frame(t, period() as f64);
+        #[cfg(feature = "demo")]
+        let shown = {
+            // "slow 10": everything ten times slower, to look at animations a picture at a time
+            static LAST: parking_lot::Mutex<(f64, f64)> = parking_lot::Mutex::new((0.0, 0.0));
+            let mut l = LAST.lock();
+            let dt = shown - l.0;
+            *l = (shown, if l.1 == 0.0 { shown } else { l.1 + dt / SLOW.load(Relaxed).max(1) as f64 });
+            l.1
+        };
         NOW.store(shown.to_bits(), Relaxed);
         raw.time = Some(shown);
         raw.predicted_dt = period();

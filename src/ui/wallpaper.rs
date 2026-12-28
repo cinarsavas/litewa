@@ -165,13 +165,13 @@ impl App {
             }
             ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, LINE()), egui::StrokeKind::Inside);
             ui.vertical(|ui| {
-                if ui.button(format!("{}  Choose image…", icons::IMAGE)).clicked()
+                if ui.button(labeled(icons::IMAGE, "Choose image…")).clicked()
                     && let Some(f) = rfd::FileDialog::new().add_filter("Images", &["jpg", "jpeg", "png", "webp"]).pick_file()
                     && let Some(p) = import(&f, "app")
                 {
                     let _ = db::kv_set(&self.db, "wp_global", &p);
                 }
-                if g.is_some() && ui.button(format!("{}  Remove", icons::TRASH)).clicked() {
+                if g.is_some() && ui.button(labeled(icons::TRASH, "Remove")).clicked() {
                     let _ = db::kv_set(&self.db, "wp_global", "");
                 }
                 if g.is_none() {
@@ -231,7 +231,7 @@ impl App {
             ui.painter().rect_stroke(r, 10.0, Stroke::new(1.0, LINE()), egui::StrokeKind::Inside);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Choose image…", icons::IMAGE)).clicked()
+                if ui.button(labeled(icons::IMAGE, "Choose image…")).clicked()
                     && let Some(f) = rfd::FileDialog::new().add_filter("Images", &["jpg", "jpeg", "png", "webp"]).pick_file()
                     && let Some(p) = import(&f, "chat")
                 {

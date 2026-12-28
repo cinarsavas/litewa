@@ -258,6 +258,12 @@ impl MessageExt for wa::Message {
         {
             current = msg;
         }
+        // LiteWA: a sticker with sound is a sticker
+        if let Some(wrapper) = current.audio_sticker_message.as_option()
+            && let Some(msg) = wrapper.message.as_option()
+        {
+            current = msg;
+        }
         current
     }
 
@@ -281,6 +287,7 @@ impl MessageExt for wa::Message {
         peel_wrapper!(view_once_message_v2_extension);
         peel_wrapper!(document_with_caption_message);
         peel_wrapper!(edited_message);
+        peel_wrapper!(audio_sticker_message);
         self
     }
 

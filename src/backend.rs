@@ -63,6 +63,7 @@ pub enum UiEvent {
     MyAbout(String),
     /// a sticker couldn't be fetched (for now); the picker shows a retry tile
     StickerFailed(String),
+    StickerSound { id: String, path: Option<PathBuf> },
     GroupInfo { jid: String, description: Option<String>, members: Vec<Member> },
     About { jid: String, about: Option<String> },
     Presence { jid: String, online: bool, last_seen: Option<i64> },
@@ -125,12 +126,14 @@ pub enum Cmd {
     Typing { chat: String, state: u8 },
     Subscribe(String),
     SetOnline(bool),
-    SendFile { chat: String, path: PathBuf, caption: String, view_once: bool },
+    SendFile { chat: String, path: PathBuf, caption: String, view_once: bool, reply_to: Option<String>, mentions: Vec<String> },
+    /// fetch the sound of a sticker in a chat, to play it
+    StickerSound { chat: String, id: String },
     SendDocument { chat: String, path: PathBuf },
     SendContact { chat: String, contact: String },
     SendPoll { chat: String, question: String, options: Vec<String>, multi: bool },
     SendEvent { chat: String, name: String, description: String, start: i64 },
-    SendNewSticker { chat: Option<String>, path: PathBuf },
+    SendNewSticker { chat: Option<String>, path: PathBuf, sound: Option<PathBuf> },
     RefreshAvatar(String),
     OpenedChat(String),
     Download { chat: String, id: String, manual: bool },
@@ -595,7 +598,11 @@ fn parse_message(msg: &wa::Message) -> Parsed {
         return ex(if once { "vo_video" } else { "video" }, v.caption.as_deref(), v.jpeg_thumbnail.as_ref(), true);
     }
     if let Some(s) = m.sticker_message.as_option() {
-        return ex("sticker", None, s.png_thumbnail.as_ref(), true);
+        let sound = s.audio_message.as_option().map(|a| {
+            let secs = a.seconds.unwrap_or(0);
+            format!(" {SOUND_MARK} {}:{:02}", secs / 60, secs % 60)
+        });
+        return ex("sticker", sound.as_deref(), s.png_thumbnail.as_ref(), true);
     }
     if let Some(a) = m.audio_message.as_option() {
         let kind = if a.ptt == Some(true) { "voice" } else { "audio" };
@@ -635,6 +642,9 @@ fn parse_message(msg: &wa::Message) -> Parsed {
     }
     Parsed::Ignore
 }
+
+/// In the text of a sticker message: it has a sound.
+pub const SOUND_MARK: char = '🔊';
 
 fn preview(kind: &str, text: &str) -> String {
     let icon = match kind {
@@ -1616,7 +1626,21 @@ async fn on_cmd(ctx: &Arc<Ctx>, client: &Arc<Client>, cmd: Cmd) -> Result<()> {
             let p = client.presence();
             let _ = if on { p.set_available().await } else { p.set_unavailable().await };
         }
-        Cmd::SendFile { chat, path, caption, view_once } => send_file(ctx, client, chat, path, caption, view_once).await?,
+        Cmd::SendFile { chat, path, caption, view_once, reply_to, mentions } => send_file(ctx, client, chat, path, caption, view_once, reply_to, mentions).await?,
+        Cmd::StickerSound { chat, id } => {
+            let blob = db::get_media_blob(&ctx.db.lock(), &chat, &id)?;
+            let path = match blob.and_then(|(_, b)| decode_msg(&b).ok()).and_then(|m| m.sticker_message.as_option().and_then(|s| s.audio_message.as_option().cloned())) {
+                Some(a) => match ensure_sound(ctx, client, &a).await {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        log::warn!("sticker sound {id}: {e:#}");
+                        None
+                    }
+                },
+                None => None,
+            };
+            ctx.send(UiEvent::StickerSound { id, path });
+        }
         Cmd::OpenedChat(chat) => {
             let unread: i64 = ctx.db.lock().query_row("SELECT unread FROM chats WHERE jid = ?1", [&chat], |r| r.get(0)).unwrap_or(0);
             send_reads(ctx, client, &chat, unread.min(50)).await;
@@ -1667,7 +1691,7 @@ async fn on_cmd(ctx: &Arc<Ctx>, client: &Arc<Client>, cmd: Cmd) -> Result<()> {
             finish_pending(ctx, &chat, &tmp, res.as_ref().ok().map(|(r, _)| r.message_id.as_str()))?;
             res.map_err(|e| anyhow!("event: {e}"))?;
         }
-        Cmd::SendNewSticker { chat, path } => send_new_sticker(ctx, client, chat, path).await?,
+        Cmd::SendNewSticker { chat, path, sound } => send_new_sticker(ctx, client, chat, path, sound).await?,
         Cmd::RefreshAvatar(jid) => {
             db::expire_avatar(&ctx.db.lock(), &jid)?;
             fetch_avatar(ctx, client, jid).await?;
@@ -1881,6 +1905,25 @@ fn stored_message(ctx: &Arc<Ctx>, chat: &str, id: &str) -> Result<(wa::Message, 
     Ok((msg, sender_raw, from_me, kind))
 }
 
+/// What a reply carries of the message it answers.
+struct QuoteFor {
+    info: wa::ContextInfo,
+    id: String,
+    sender: String,
+    text: String,
+}
+
+fn quote_for(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: &str, qid: &str) -> Option<QuoteFor> {
+    let (qmsg, sender_raw, from_me, _) = stored_message(ctx, chat, qid).ok()?;
+    let me = client.pn().map(|j| j.to_non_ad().to_string()).unwrap_or_default();
+    let sender = if from_me { me } else if sender_raw.is_empty() { chat.to_string() } else { sender_raw };
+    let text = match parse_message(&qmsg) {
+        Parsed::Show(ex) => preview(ex.kind, &ex.text),
+        _ => String::new(),
+    };
+    Some(QuoteFor { info: whatsapp_rust::wacore::proto_helpers::build_quote_context(qid.to_string(), sender.clone(), &qmsg), id: qid.to_string(), sender, text })
+}
+
 async fn send_text(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, text: String, reply_to: Option<String>, mentions: Vec<String>, link: Option<LinkPreviewData>) -> Result<()> {
     let tmp = insert_pending(ctx, &chat, "text", &text, None, None, None)?;
     let timer = crate::db_extra::timer(&ctx.db.lock(), &chat);
@@ -1888,18 +1931,11 @@ async fn send_text(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, text: Str
     let mut ci = wa::ContextInfo::default();
     let mut has_ci = false;
     if let Some(qid) = &reply_to
-        && let Ok((qmsg, sender_raw, from_me, _)) = stored_message(ctx, &chat, qid)
+        && let Some(q) = quote_for(ctx, client, &chat, qid)
     {
-        let sender = if from_me { client.pn().map(|j| j.to_non_ad().to_string()).unwrap_or_default() } else if sender_raw.is_empty() { chat.clone() } else { sender_raw };
-        ci = whatsapp_rust::wacore::proto_helpers::build_quote_context(qid.clone(), sender.clone(), &qmsg);
+        ci = q.info;
         has_ci = true;
-        let qtext = match parse_message(&qmsg) {
-            Parsed::Show(ex) => preview(ex.kind, &ex.text),
-            _ => String::new(),
-        };
-        let me = client.pn().map(|j| j.to_non_ad().to_string()).unwrap_or_default();
-        let qs = if from_me { me } else { sender };
-        db::set_quote(&ctx.db.lock(), &chat, &tmp, qid, &qs, &qtext, false)?;
+        db::set_quote(&ctx.db.lock(), &chat, &tmp, &q.id, &q.sender, &q.text, false)?;
     }
     if !mentions.is_empty() {
         ci.mentioned_jid = mentions;
@@ -1942,7 +1978,7 @@ async fn forward(ctx: &Arc<Ctx>, client: &Arc<Client>, from_chat: String, id: St
         if let Some(path) = &local
             && matches!(kind.as_str(), "image" | "document")
         {
-            send_file(ctx, client, chat.clone(), PathBuf::from(path), String::new(), false).await?;
+            send_file(ctx, client, chat.clone(), PathBuf::from(path), String::new(), false, None, vec![]).await?;
             continue;
         }
         if kind == "text" {
@@ -1957,11 +1993,12 @@ async fn forward(ctx: &Arc<Ctx>, client: &Arc<Client>, from_chat: String, id: St
             };
         }
         let blob = msg.encode_to_vec();
+        let out = with_sound(msg.clone(), &chat);
         let label = db::message_ref(&ctx.db.lock(), &from_chat, &id).map(|r| r.3).unwrap_or_default();
         let tmp = insert_pending(ctx, &chat, &kind, &label, None, local.as_deref(), (kind != "text").then_some(blob.as_slice()))?;
         db::set_quote(&ctx.db.lock(), &chat, &tmp, "", "", "", true)?;
         let dest: Jid = chat.parse().map_err(|e| anyhow!("bad jid: {e:?}"))?;
-        let res = client.send_message(dest, msg.clone()).await;
+        let res = client.send_message(dest, out).await;
         finish_pending(ctx, &chat, &tmp, res.as_ref().ok().map(|r| r.message_id.as_str()))?;
         res.map_err(|e| anyhow!("forward failed: {e}"))?;
     }
@@ -2071,8 +2108,88 @@ async fn send_document(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path:
     Ok(())
 }
 
+// ───────────── stickers with sound ─────────────
+
+/// WhatsApp doesn't put sounds on stickers in channels and statuses.
+fn takes_sound(chat: &str) -> bool {
+    !(chat.ends_with("@newsletter") || chat.ends_with("@broadcast") || chat.ends_with("@bot"))
+}
+
+fn sound_mark(a: Option<&wa::message::AudioMessage>) -> String {
+    a.map(|a| {
+        let secs = a.seconds.unwrap_or(0);
+        format!(" {SOUND_MARK} {}:{:02}", secs / 60, secs % 60)
+    })
+    .unwrap_or_default()
+}
+
+/// The form a sticker with a sound travels in: the same sticker in a wrapper of its own.
+fn with_sound(mut msg: wa::Message, chat: &str) -> wa::Message {
+    if let Some(s) = msg.sticker_message.as_option_mut()
+        && !takes_sound(chat)
+    {
+        s.audio_message = MessageField::none();
+    }
+    if msg.sticker_message.as_option().is_none_or(|s| !s.audio_message.is_set()) {
+        return msg;
+    }
+    let inner = wa::Message { sticker_message: std::mem::take(&mut msg.sticker_message), ..Default::default() };
+    msg.audio_sticker_message = MessageField::some(wa::message::FutureProofMessage { message: MessageField::some(inner), ..Default::default() });
+    msg
+}
+
+fn sound_file(ctx: &Ctx, sha: &[u8]) -> PathBuf {
+    ctx.media_dir.join(format!("sticker-sound-{}.ogg", hex(sha)))
+}
+
+async fn upload_sound(ctx: &Arc<Ctx>, client: &Arc<Client>, ogg: Vec<u8>, seconds: u32, mime: Option<String>) -> Result<wa::message::AudioMessage> {
+    let len = ogg.len() as u64;
+    let up = client.upload(ogg.clone(), MediaType::Audio, Default::default()).await.map_err(|e| anyhow!("upload: {e}"))?;
+    // our own copy, for playing it and for sending the sticker again
+    let _ = tokio::fs::write(sound_file(ctx, &up.file_sha256), &ogg).await;
+    Ok(wa::message::AudioMessage {
+        url: Some(up.url),
+        direct_path: Some(up.direct_path),
+        media_key: Some(up.media_key.to_vec()),
+        file_enc_sha256: Some(up.file_enc_sha256.to_vec()),
+        file_sha256: Some(up.file_sha256.to_vec()),
+        file_length: Some(len),
+        media_key_timestamp: Some(up.media_key_timestamp),
+        mimetype: Some(mime.unwrap_or_else(|| "audio/ogg; codecs=opus".into())),
+        seconds: Some(seconds.max(1)),
+        ..Default::default()
+    })
+}
+
+async fn ensure_sound(ctx: &Arc<Ctx>, client: &Arc<Client>, a: &wa::message::AudioMessage) -> Result<PathBuf> {
+    let sha = a.file_sha256.as_ref().ok_or_else(|| anyhow!("the sound has no checksum"))?;
+    let path = sound_file(ctx, sha);
+    if !path.exists() {
+        let msg = wa::Message { audio_message: MessageField::some(a.clone()), ..Default::default() };
+        let (bytes, _, _) = download_msg(client, &msg).await?;
+        tokio::fs::write(&path, &bytes).await?;
+    }
+    Ok(path)
+}
+
+/// The sound uploaded afresh (links on WhatsApp's servers expire).
+async fn again_sound(ctx: &Arc<Ctx>, client: &Arc<Client>, a: &wa::message::AudioMessage) -> Result<wa::message::AudioMessage> {
+    let ogg = tokio::fs::read(ensure_sound(ctx, client, a).await?).await?;
+    upload_sound(ctx, client, ogg, a.seconds.unwrap_or(1), a.mimetype.clone()).await
+}
+
 /// Upload a sticker made in the creator; send it if a chat is given, and keep it in favourites.
-async fn send_new_sticker(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: Option<String>, path: PathBuf) -> Result<()> {
+async fn send_new_sticker(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: Option<String>, path: PathBuf, sound: Option<PathBuf>) -> Result<()> {
+    let audio = match &sound {
+        Some(s) => {
+            let ogg = tokio::fs::read(s).await?;
+            let pcm = voice::decode_ogg(&ogg)?;
+            let secs = (pcm.len() as u32).div_ceil(16_000);
+            Some(upload_sound(ctx, client, ogg, secs, None).await?)
+        }
+        None => None,
+    };
+    let mark = sound_mark(audio.as_ref());
     let data = tokio::fs::read(&path).await?;
     let animated = data.len() > 40 && data[..data.len().min(64)].windows(4).any(|w| w == b"ANIM" || w == b"VP8X") && data.windows(4).any(|w| w == b"ANMF");
     let len = data.len() as u64;
@@ -2091,6 +2208,7 @@ async fn send_new_sticker(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: Option<Str
             width: Some(512),
             height: Some(512),
             is_animated: Some(animated),
+            audio_message: audio.map(MessageField::some).unwrap_or_else(MessageField::none),
             ..Default::default()
         }),
         ..Default::default()
@@ -2106,18 +2224,32 @@ async fn send_new_sticker(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: Option<Str
     ctx.send(UiEvent::StickersChanged);
     push_favorite(ctx, client, &sha, true).await;
     if let Some(chat) = chat {
-        let tmp = insert_pending(ctx, &chat, "sticker", "", None, Some(&p), Some(&blob))?;
+        let tmp = insert_pending(ctx, &chat, "sticker", &mark, None, Some(&p), Some(&blob))?;
         let to: Jid = chat.parse().map_err(|e| anyhow!("bad jid: {e:?}"))?;
-        let res = client.send_message(to, msg).await;
+        let res = client.send_message(to, with_sound(msg, &chat)).await;
         finish_pending(ctx, &chat, &tmp, res.as_ref().ok().map(|r| r.message_id.as_str()))?;
         res.map_err(|e| anyhow!("send failed: {e}"))?;
     }
     Ok(())
 }
 
-async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: PathBuf, caption: String, view_once: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: PathBuf, caption: String, view_once: bool, reply_to: Option<String>, mentions: Vec<String>) -> Result<()> {
     let timer = crate::db_extra::timer(&ctx.db.lock(), &chat);
-    let ctxi = || if timer > 0 { MessageField::some(wa::ContextInfo { expiration: Some(timer), ..Default::default() }) } else { MessageField::none() };
+    let quote = reply_to.and_then(|qid| quote_for(ctx, client, &chat, &qid));
+    let ctxi = || {
+        if timer == 0 && quote.is_none() && mentions.is_empty() {
+            return MessageField::none();
+        }
+        let mut ci = quote.as_ref().map(|q| q.info.clone()).unwrap_or_default();
+        ci.expiration = (timer > 0).then_some(timer);
+        ci.mentioned_jid = mentions.clone();
+        MessageField::some(ci)
+    };
+    let quoted = |tmp: &str| match &quote {
+        Some(q) => db::set_quote(&ctx.db.lock(), &chat, tmp, &q.id, &q.sender, &q.text, false),
+        None => Ok(()),
+    };
     let data = tokio::fs::read(&path).await.with_context(|| format!("reading {}", path.display()))?;
     let mime = mime_guess::from_path(&path).first_or_octet_stream().essence_str().to_string();
     let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
@@ -2133,6 +2265,7 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
         let d2 = data.clone();
         let thumb = tokio::task::spawn_blocking(move || make_thumb(&d2)).await?;
         let tmp = insert_pending(ctx, &chat, if view_once { "vo_image" } else { "image" }, &caption, thumb.as_ref().map(|t| t.0.as_slice()), Some(&local_s), None)?;
+        quoted(&tmp)?;
         let len = data.len() as u64;
         let up = match client.upload(data, MediaType::Image, Default::default()).await {
             Ok(u) => u,
@@ -2167,7 +2300,24 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
     } else if mime.starts_with("video/") || mime.starts_with("audio/") {
         let is_video = mime.starts_with("video/");
         let kind = if is_video { if view_once { "vo_video" } else { "video" } } else { "audio" };
-        let tmp = insert_pending(ctx, &chat, kind, &caption, None, Some(&local_s), None)?;
+        // a still from the start, so there's something to see before it's downloaded
+        let still = if is_video {
+            let p = path.clone();
+            tokio::task::spawn_blocking(move || {
+                let secs = crate::player::video_info(&p).ok()?.0;
+                let (img, _) = crate::player::frames(&p, 0.0, 0.1, 10.0, 1280).ok()?.into_iter().next()?;
+                let (w, h) = img.dimensions();
+                let mut out = Vec::new();
+                let small = image::DynamicImage::ImageRgba8(img).thumbnail(160, 160).to_rgb8();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 65).encode_image(&small).ok()?;
+                Some((out, w, h, secs))
+            })
+            .await?
+        } else {
+            None
+        };
+        let tmp = insert_pending(ctx, &chat, kind, &caption, still.as_ref().map(|s| s.0.as_slice()), Some(&local_s), None)?;
+        quoted(&tmp)?;
         let len = data.len() as u64;
         let up = match client.upload(data, if is_video { MediaType::Video } else { MediaType::Audio }, Default::default()).await {
             Ok(u) => u,
@@ -2189,6 +2339,10 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
                     mimetype: Some(mime),
                     caption: (!caption.is_empty()).then_some(caption),
                     streaming_sidecar: up.streaming_sidecar,
+                    seconds: still.as_ref().map(|s| s.3.round() as u32),
+                    width: still.as_ref().map(|s| s.1),
+                    height: still.as_ref().map(|s| s.2),
+                    jpeg_thumbnail: still.map(|s| s.0),
                     view_once: view_once.then_some(true),
                     context_info: ctxi(),
                     ..Default::default()
@@ -2207,6 +2361,7 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
                     media_key_timestamp: Some(up.media_key_timestamp),
                     mimetype: Some(mime),
                     ptt: Some(false),
+                    context_info: ctxi(),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -2218,6 +2373,7 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
     } else {
         let label = if caption.is_empty() { file_name.clone() } else { format!("{file_name}\n{caption}") };
         let tmp = insert_pending(ctx, &chat, "document", &label, None, Some(&local_s), None)?;
+        quoted(&tmp)?;
         let len = data.len() as u64;
         let up = match client.upload(data, MediaType::Document, Default::default()).await {
             Ok(u) => u,
@@ -2239,6 +2395,7 @@ async fn send_file(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, path: Pat
                 file_name: Some(file_name.clone()),
                 title: Some(file_name),
                 caption: (!caption.is_empty()).then_some(caption),
+                context_info: ctxi(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -2501,7 +2658,18 @@ async fn send_sticker(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, sha: S
     let Some(orig_st) = orig.sticker_message.as_option().cloned() else { return Err(anyhow!("not a sticker")) };
     let path = ensure_sticker_file(ctx, client, &sha).await?;
     let data = tokio::fs::read(&path).await?;
-    let tmp = insert_pending(ctx, &chat, "sticker", "", None, Some(&path), Some(&blob))?;
+    let sound = orig_st.audio_message.as_option().cloned().filter(|_| takes_sound(&chat));
+    let tmp = insert_pending(ctx, &chat, "sticker", &sound_mark(sound.as_ref()), None, Some(&path), Some(&blob))?;
+    let audio = match &sound {
+        Some(a) => match again_sound(ctx, client, a).await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                log::warn!("sticker goes without its sound: {e:#}");
+                None
+            }
+        },
+        None => None,
+    };
     let len = data.len() as u64;
     let up = match client.upload(data, MediaType::Sticker, Default::default()).await {
         Ok(u) => u,
@@ -2524,12 +2692,13 @@ async fn send_sticker(ctx: &Arc<Ctx>, client: &Arc<Client>, chat: String, sha: S
             height: orig_st.height,
             is_animated: orig_st.is_animated,
             png_thumbnail: orig_st.png_thumbnail.clone(),
+            audio_message: audio.or(orig_st.audio_message.as_option().cloned()).map(MessageField::some).unwrap_or_else(MessageField::none),
             ..Default::default()
         }),
         ..Default::default()
     };
     let to: Jid = chat.parse().map_err(|e| anyhow!("bad jid: {e:?}"))?;
-    let res = client.send_message(to, msg.clone()).await;
+    let res = client.send_message(to, with_sound(msg.clone(), &chat)).await;
     finish_pending(ctx, &chat, &tmp, res.as_ref().ok().map(|r| r.message_id.as_str()))?;
     if let Ok(r) = &res {
         // the fresh upload is the best copy to keep for next time
@@ -3409,5 +3578,89 @@ mod clock_tests {
         assert!((3599..=3601).contains(&d), "{d}");
         super::set_skew(2);
         assert!((super::now() - chrono::Utc::now().timestamp()).abs() <= 1);
+    }
+}
+
+#[cfg(test)]
+mod sound_sticker_tests {
+    use super::*;
+
+    /// Fields of a protobuf message: (number, contents) of the ones with a length.
+    fn fields(mut b: &[u8]) -> Vec<(u64, Vec<u8>)> {
+        let int = |b: &mut &[u8]| {
+            let (mut v, mut n) = (0u64, 0);
+            loop {
+                let x = b[0];
+                *b = &b[1..];
+                v |= ((x & 0x7f) as u64) << n;
+                n += 7;
+                if x < 0x80 {
+                    return v;
+                }
+            }
+        };
+        let mut out = vec![];
+        while !b.is_empty() {
+            let tag = int(&mut b);
+            match tag & 7 {
+                2 => {
+                    let n = int(&mut b) as usize;
+                    out.push((tag >> 3, b[..n].to_vec()));
+                    b = &b[n..];
+                }
+                0 => {
+                    int(&mut b);
+                }
+                other => panic!("wire type {other}"),
+            }
+        }
+        out
+    }
+
+    fn sticker(sound: bool) -> wa::Message {
+        let audio = wa::message::AudioMessage { seconds: Some(7), mimetype: Some("audio/ogg; codecs=opus".into()), ..Default::default() };
+        wa::Message {
+            sticker_message: MessageField::some(wa::message::StickerMessage {
+                mimetype: Some("image/webp".into()),
+                audio_message: if sound { MessageField::some(audio) } else { MessageField::none() },
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_sound_travels_the_way_whatsapp_sends_it() {
+        let out = with_sound(sticker(true), "905550000000@s.whatsapp.net");
+        let bytes = out.encode_to_vec();
+        // audioStickerMessage (134) { message (1) { stickerMessage (26) { audioMessage (26) } } }
+        let inside = |b: &[u8], n: u64| fields(b).into_iter().find(|f| f.0 == n).unwrap_or_else(|| panic!("no field {n}")).1;
+        assert_eq!(fields(&bytes).len(), 1, "nothing beside the wrapper");
+        let st = inside(&inside(&inside(&bytes, 134), 1), 26);
+        let audio = inside(&st, 26);
+        // mimetype is field 2 of an audio message, 5 of a sticker
+        assert_eq!(inside(&audio, 2), b"audio/ogg; codecs=opus");
+        assert_eq!(inside(&st, 5), b"image/webp");
+    }
+
+    #[test]
+    fn a_sound_sticker_is_shown_as_a_sticker() {
+        let bytes = with_sound(sticker(true), "1@s.whatsapp.net").encode_to_vec();
+        let got = wa::Message::decode_from_slice(&bytes).unwrap();
+        let Parsed::Show(ex) = parse_message(&got) else { panic!("not shown") };
+        assert_eq!(ex.kind, "sticker");
+        assert!(ex.text.contains(SOUND_MARK) && ex.text.contains("0:07"));
+        // what's stored still has the sound, for playing and sending it on
+        let kept = decode_msg(&got.get_base_message().encode_to_vec()).unwrap();
+        assert!(kept.sticker_message.as_option().unwrap().audio_message.is_set());
+    }
+
+    #[test]
+    fn silent_stickers_and_channels_stay_plain() {
+        for (sound, chat) in [(false, "1@s.whatsapp.net"), (true, "1@newsletter")] {
+            let m = with_sound(sticker(sound), chat);
+            assert!(m.sticker_message.is_set() && !m.audio_sticker_message.is_set());
+            assert!(!m.sticker_message.as_option().unwrap().audio_message.is_set());
+        }
     }
 }

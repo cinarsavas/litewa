@@ -60,19 +60,25 @@ impl App {
                 }
             });
         }
+        let mut on = picker::CUSTOM_ON_PHOTOS.load(Ordering::Relaxed);
+        if switch(ui, &mut on, "Use them on photos and stickers too") {
+            picker::CUSTOM_ON_PHOTOS.store(on, Ordering::Relaxed);
+            let _ = db::kv_set(&self.db, "custom_on_photos", if on { "1" } else { "0" });
+            self.textures.retain(|k, _| !k.starts_with("emp:"));
+        }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if ui.button(format!("{}  Add emoji…", icons::PLUS)).clicked() {
+            if ui.button(labeled(icons::PLUS, "Add emoji…")).clicked() {
                 self.emoji_add = Some(EmojiAdd::default());
             }
-            if ui.button(format!("{}  Import a pack folder…", icons::FOLDER_OPEN)).on_hover_text("A folder of PNG/WebP emoji images from any pack").clicked()
+            if ui.button(labeled(icons::FOLDER_OPEN, "Import a pack folder…")).on_hover_text("A folder of PNG/WebP emoji images from any pack").clicked()
                 && let Some(src) = rfd::FileDialog::new().pick_folder()
             {
                 let n = import_pack(&src);
                 self.custom_emoji_changed();
                 self.toast(format!("Imported {n} emoji image{}", if n == 1 { "" } else { "s" }));
             }
-            if ui.button(format!("{}  Import emoji font…", icons::TEXT_AA)).on_hover_text("A colour emoji font (.ttf), e.g. Apple Color Emoji for Windows").clicked()
+            if ui.button(labeled(icons::TEXT_AA, "Import emoji font…")).on_hover_text("A colour emoji font (.ttf), e.g. Apple Color Emoji for Windows").clicked()
                 && let Some(f) = rfd::FileDialog::new().add_filter("Emoji font", &["ttf", "otf", "ttc"]).pick_file()
             {
                 self.toast("Reading the emoji font… (this can take a minute)".to_string());
@@ -88,12 +94,12 @@ impl App {
                     }
                 });
             }
-            if ui.button(format!("{}  Open folder", icons::FOLDER)).clicked() {
+            if ui.button(labeled(icons::FOLDER, "Open folder")).clicked() {
                 let dir = custom_emoji_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = open::that_detached(&dir);
             }
-            if ui.button(format!("{}  Reload", icons::ARROW_CLOCKWISE)).on_hover_text("After changing files in the folder yourself").clicked() {
+            if ui.button(labeled(icons::ARROW_CLOCKWISE, "Reload")).on_hover_text("After changing files in the folder yourself").clicked() {
                 self.custom_emoji_changed();
             }
         });
@@ -109,7 +115,7 @@ impl App {
 
     fn custom_emoji_changed(&mut self) {
         reload_custom_emoji();
-        self.textures.retain(|k, _| !k.starts_with("em:") && !k.starts_with("cem:"));
+        self.textures.retain(|k, _| !k.starts_with("em:") && !k.starts_with("cem:") && !k.starts_with("emp:"));
     }
 
     /// "Add emoji" dialog: which emoji + which image.
@@ -167,7 +173,7 @@ impl App {
             ui.add_space(8.0);
             ui.label(RichText::new("2. Which image should show instead?").color(TEXT()));
             ui.horizontal(|ui| {
-                if ui.button(format!("{}  Choose image…", icons::IMAGE)).clicked()
+                if ui.button(labeled(icons::IMAGE, "Choose image…")).clicked()
                     && let Some(f) = rfd::FileDialog::new().add_filter("Images", &["png", "webp", "jpg", "jpeg", "gif"]).pick_file()
                 {
                     st.image = Some(f);

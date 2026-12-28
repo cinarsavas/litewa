@@ -48,13 +48,18 @@ impl App {
         if !self.attach_open {
             return;
         }
-        let h = ITEMS.len() as f32 * 42.0 + 16.0;
+        // it stands on its bottom edge, above the button, however tall it gets; rows get lower
+        // in a very low window
+        let screen = ctx.content_rect();
+        let bottom = anchor.top() - 12.0;
+        let row = ((bottom - screen.top() - 26.0) / ITEMS.len() as f32).clamp(26.0, 42.0);
         // width fits the longest label; the icon column sits right above the 📎 button
         let label_w = ITEMS.iter().map(|(_, l, _)| ctx.fonts_mut(|f| f.layout_no_wrap(l.to_string(), FontId::proportional(14.5), TEXT()).size().x)).fold(0.0, f32::max);
         let row_w = 52.0 + label_w + 22.0;
-        let pos = egui::pos2(anchor.center().x - 8.0 - 22.0, anchor.top() - h - 10.0);
+        let pos = egui::pos2((anchor.center().x - 8.0 - 22.0).max(screen.left() + 6.0), bottom);
+        flow::from(ctx, egui::Id::unique("attach_menu"), egui::Rect::from_center_size(anchor.center_top() - Vec2::new(0.0, 22.0), Vec2::splat(19.0)));
         let mut picked = None;
-        let area = egui::Area::new(egui::Id::unique("attach_menu")).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
+        let area = egui::Area::new(egui::Id::unique("attach_menu")).pivot(Align2::LEFT_BOTTOM).fixed_pos(pos).order(egui::Order::Foreground).show(ctx, |ui| {
             egui::Frame::new()
                 .fill(style::popup_fill())
                 .corner_radius(14)
@@ -62,14 +67,15 @@ impl App {
                 .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(90) })
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, (icon, label, col)) in ITEMS.iter().enumerate() {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, 42.0), Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, row), Sense::click());
                         let hov = self.anim_bool(ctx, ("att_h", i), resp.hovered(), 0.1);
                         if hov > 0.0 {
                             ui.painter().rect_filled(r, 10.0, SELECTED().gamma_multiply(hov));
                         }
                         let c = r.left_center() + Vec2::new(22.0, 0.0);
-                        ui.painter().circle_filled(c, 15.0, *col);
+                        ui.painter().circle_filled(c, 15.0f32.min(row / 2.0 - 2.0) * (1.0 + 0.08 * hov), *col);
                         ui.painter().text(c, Align2::CENTER_CENTER, *icon, icof(16.0), Color32::WHITE);
                         ui.painter().text(r.left_center() + Vec2::new(52.0, 0.0), Align2::LEFT_CENTER, *label, FontId::proportional(14.5), TEXT());
                         if resp.clicked() {
@@ -95,18 +101,13 @@ impl App {
                 }
             }
             1 => {
-                if let Some(files) = rfd::FileDialog::new()
-                    .add_filter("Photos & videos", &["jpg", "jpeg", "png", "webp", "gif", "mp4", "mov", "3gp", "mkv", "webm"])
-                    .pick_files()
-                {
-                    self.attachments.extend(files);
-                }
+                self.pick_media();
             }
             2 => self.attach_dialog_state = AttachDialog::Camera(None, None),
             3 => {
                 if let Some(files) = rfd::FileDialog::new().add_filter("Audio", &["mp3", "m4a", "aac", "ogg", "opus", "wav", "flac"]).pick_files() {
                     for path in files {
-                        let _ = self.cmd.send(Cmd::SendFile { chat: chat.to_string(), path, caption: String::new(), view_once: false });
+                        let _ = self.cmd.send(Cmd::SendFile { chat: chat.to_string(), path, caption: String::new(), view_once: false, reply_to: None, mentions: vec![] });
                     }
                 }
             }

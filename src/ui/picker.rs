@@ -98,6 +98,11 @@ fn from_pack(which: usize, e: &str) -> Option<&'static [u8]> {
 
 /// Folder for the "Custom" emoji set.
 pub(super) fn custom_emoji_dir() -> std::path::PathBuf {
+    // tests on made-up data keep out of the real folder
+    #[cfg(feature = "demo")]
+    if let Some(d) = std::env::var_os("LITEWA_SCREENSHOT") {
+        return std::path::PathBuf::from(d).join("emoji");
+    }
     dirs::data_dir().unwrap_or_default().join("LiteWA").join("emoji")
 }
 
@@ -171,8 +176,25 @@ fn from_custom(e: &str) -> Option<&'static [u8]> {
 /// Image bytes (webp or png) for an emoji grapheme in the chosen set, falling back to Noto,
 /// then Twemoji, when the set doesn't have it.
 pub(super) fn twemoji(e: &str) -> Option<&'static [u8]> {
+    emoji_in(EMOJI_STYLE.load(std::sync::atomic::Ordering::Relaxed) as usize, e)
+}
+
+/// Settings: your own emoji pictures also go on photos and stickers.
+pub(super) static CUSTOM_ON_PHOTOS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The picture of an emoji for putting on a photo or sticker: yours if there is one (whichever
+/// set the chats use), or never yours if that's switched off.
+pub(super) fn photo_emoji(e: &str) -> Option<&'static [u8]> {
+    let set = EMOJI_STYLE.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    if CUSTOM_ON_PHOTOS.load(std::sync::atomic::Ordering::Relaxed) {
+        from_custom(e).or_else(|| emoji_in(set, e))
+    } else {
+        emoji_in(if set == 5 { 0 } else { set }, e)
+    }
+}
+
+fn emoji_in(style: usize, e: &str) -> Option<&'static [u8]> {
     use twemoji_assets::png::PngTwemojiAsset;
-    let style = EMOJI_STYLE.load(std::sync::atomic::Ordering::Relaxed) as usize;
     let tw = || PngTwemojiAsset::from_emoji(e).or_else(|| PngTwemojiAsset::from_emoji(&e.replace('\u{fe0f}', ""))).map(|a| a.data.0);
     let pick = match style {
         0 => from_pack(0, e),
@@ -797,7 +819,7 @@ impl App {
         for (glyph, tip, what) in [
             (icons::DOWNLOAD_SIMPLE, "Import a sticker pack (folder, .zip, .wastickers)", 1),
             (icons::ARROW_CLOCKWISE, "Get favourites from my phone", 2),
-            (icons::SPARKLE, "Make an animated sticker (GIF, animated WebP or a short MP4)", 3),
+            (icons::SPARKLE, "Make a moving sticker from a GIF or video", 3),
             (icons::PLUS, "Make a sticker from a photo", 0),
         ] {
             let r = egui::Rect::from_center_size(egui::pos2(rx, cy), Vec2::splat(34.0));
@@ -811,16 +833,11 @@ impl App {
                 if what == 0 {
                     make = true;
                 } else if what == 3 {
-                    if let Some(src) = rfd::FileDialog::new().add_filter("Animation", &["gif", "webp", "mp4", "mov", "m4v"]).pick_file() {
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        let ctx2 = ctx.clone();
-                        std::thread::spawn(move || {
-                            let dir = dirs::data_dir().unwrap_or_default().join("LiteWA").join("media").join("stickers-made");
-                            let _ = tx.send(anim_sticker::make(&src, &dir).map_err(|e| format!("{e:#}")));
-                            ctx2.request_repaint();
-                        });
-                        self.anim_making = Some((chat.to_string(), rx));
-                        self.toast("Making the animated sticker…".into());
+                    if let Some(src) = rfd::FileDialog::new().add_filter("GIFs and videos", &["gif", "webp", "mp4", "mov", "m4v", "3gp"]).pick_file() {
+                        let mut sm = sticker_maker::StickerMaker::new();
+                        sm.open(src, self.repaint_fn());
+                        self.sticker_maker = Some(sm);
+                        self.picker = None;
                     }
                 } else if what == 2 {
                     self.toast("Asking your phone for your favourite stickers…".into());
@@ -880,6 +897,9 @@ impl App {
                         .or_else(|| self.texture(ctx, &format!("pk:{p}"), 160, || std::fs::read(p2).ok()));
                     let inner = r.shrink(10.0 - 3.0 * hov);
                     if let Some(t) = tex {
+                        if resp.clicked() {
+                            self.launch_picture(inner, &t);
+                        }
                         let s = t.size_vec2();
                         let k = (inner.width() / s.x).min(inner.height() / s.y);
                         egui::Image::new(&t).paint_at(ui, egui::Rect::from_center_size(inner.center(), s * k));
@@ -887,7 +907,7 @@ impl App {
                         fx::shimmer(ui, r.shrink(16.0), 10.0);
                     }
                     if resp.clicked() {
-                        *action = Some(Cmd::SendNewSticker { chat: Some(chat.to_string()), path: PathBuf::from(p) });
+                        *action = Some(Cmd::SendNewSticker { chat: Some(chat.to_string()), path: PathBuf::from(p), sound: None });
                     }
                 }
             });
@@ -925,6 +945,9 @@ impl App {
                     let inner = r.shrink(10.0 - 3.0 * hov);
                     match tex {
                         Some(t) => {
+                            if resp.clicked() {
+                                self.launch_picture(inner, &t);
+                            }
                             let s = t.size_vec2();
                             let k = (inner.width() / s.x).min(inner.height() / s.y);
                             egui::Image::new(&t).paint_at(ui, egui::Rect::from_center_size(inner.center(), s * k));
@@ -1000,6 +1023,8 @@ impl App {
                     match rec.finish() {
                         Ok(Some(note)) => {
                             let _ = self.cmd.send(Cmd::SendVoice { chat: chat.to_string(), note });
+                            self.launch(fx::From::Button, None);
+                            self.scroll_bottom = true;
                         }
                         Ok(None) => self.toast("Voice message too short".into()),
                         Err(e) => self.toast(format!("Recording failed: {e:#}")),

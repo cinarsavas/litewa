@@ -68,6 +68,16 @@ pub(super) fn drive(ctx: &egui::Context, raw: &mut egui::RawInput) {
             })));
             r.next = Instant::now() + Duration::from_millis(5);
         }
+        "slow" => motion::SLOW.store(n(1) as u32, Ordering::Relaxed),
+        "attach" => ATTACH.lock().extend(step[7..].split_whitespace().map(PathBuf::from)),
+        "key" => {
+            if let Some(k) = Key::from_name(a[1]) {
+                let modifiers = egui::Modifiers { ctrl: a.contains(&"ctrl"), command: a.contains(&"ctrl"), shift: a.contains(&"shift"), ..Default::default() };
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers });
+                }
+            }
+        }
         "fake" => *FAKE.lock() = Some(step[5..].to_string()),
         // "spin 1500 -1": a wheel notch every 60 ms for 1500 ms
         "spin" => {
@@ -107,11 +117,17 @@ pub(super) fn time_frame(work: Option<f32>) {
     }
 }
 
+static ATTACH: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(vec![]);
 static FAKE: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 impl App {
     /// "fake group 5 share" / "fake group 3" / "fake video" / "fake voice" / "fake ring" / "fake end"
     pub(super) fn demo_tick(&mut self) {
+        self.attachments.append(&mut ATTACH.lock());
+        if self.demo_reload.as_ref().is_some_and(|t| t.secs() > 0.15) {
+            self.demo_reload = None;
+            self.reload_msgs();
+        }
         let Some(what) = FAKE.lock().take() else { return };
         let a: Vec<&str> = what.split_whitespace().collect();
         let pic = |w: usize, h: usize, c: [u8; 3]| crate::video::Rgba {
@@ -120,6 +136,18 @@ impl App {
             px: (0..w * h).flat_map(|i| { let k = 0.5 + 0.5 * (i / w) as f32 / h as f32; [(c[0] as f32 * k) as u8, (c[1] as f32 * k) as u8, (c[2] as f32 * k) as u8, 255] }).collect(),
             seq: 0,
         };
+        if a[0] == "anim" {
+            self.send_anim = a[1].parse().unwrap_or(7);
+            return;
+        }
+        if a[0] == "sendmedia" {
+            // the draft goes out; its picture turns up in the chat a moment later
+            let chat = self.open.clone().unwrap_or_default();
+            self.media_send(&chat);
+            let _ = self.db.execute("INSERT INTO messages(chat,id,sender,sender_raw,sender_name,from_me,ts,kind,text,status,media_path) VALUES(?1,?2,?1,?1,'',1,?3,'image','look',2,?4)", rusqlite::params![chat, format!("demo{}", motion::now()), now(), a[1]]);
+            self.demo_reload = Some(Moment::now());
+            return;
+        }
         if matches!(a[0], "msg" | "mine" | "typing" | "toast") {
             // a message arrives / is sent, someone types, a notice pops up
             let chat = self.open.clone().unwrap_or_default();
@@ -135,7 +163,8 @@ impl App {
                     let id = format!("demo{}", motion::now());
                     let _ = self.db.execute("INSERT INTO messages(chat,id,sender,sender_raw,sender_name,from_me,ts,kind,text,status) VALUES(?1,?2,?1,?1,'',?3,?4,'text',?5,2)", rusqlite::params![chat, id, me, now(), text]);
                     if me {
-                        self.pending_fly = Some((Moment::now(), self.send_btn));
+                        let at = egui::pos2(self.composer_at.x, self.composer_at.y);
+                        self.launch(fx::From::Text { text: self.db.query_row("SELECT text FROM messages WHERE id = ?1", [&id], |r| r.get(0)).unwrap_or_default(), at, wrap: 900.0 }, None);
                         self.scroll_bottom = true;
                     }
                     self.reload_msgs();

@@ -31,6 +31,8 @@ mod ai;
 mod callview;
 mod fx;
 mod msgops;
+mod layers;
+mod media;
 mod sticker_maker;
 mod panels;
 mod picker;
@@ -388,7 +390,14 @@ pub struct App {
     chat_search: Option<msgops::ChatSearch>,
     viewer: Option<msgops::Viewer>,
     attachments: Vec<PathBuf>,
-    attach_caption: String,
+    /// photos and files on their way out, by chat (see media.rs)
+    media: HashMap<String, media::Draft>,
+    /// send photos in HD
+    media_hd: bool,
+    /// notices from sending and saving in the background
+    media_errors: Arc<parking_lot::Mutex<Vec<String>>>,
+    /// where typed text starts in the message box
+    composer_at: egui::Pos2,
     mentions: HashMap<String, String>,
     mention_fetch: Option<String>,
     flash: Option<(String, Moment)>,
@@ -417,17 +426,21 @@ pub struct App {
     wallpaper: u8,
     send_anim: u8,
     /// own messages flying from the send button: id -> (start time, start pos)
-    fly: HashMap<i64, (Moment, egui::Pos2)>,
+    fly: HashMap<i64, std::rc::Rc<fx::Launch>>,
     attach_open: bool,
     attach_dialog_state: attach::AttachDialog,
     sticker_maker: Option<sticker_maker::StickerMaker>,
+    /// a sticker in a chat whose sound is being fetched
+    sound_wait: Option<String>,
+    #[cfg(feature = "demo")]
+    demo_reload: Option<Moment>,
     focus_composer: bool,
     refreshed_avatars: HashSet<String>,
     aspect: HashMap<String, f32>,
     info_cache: Option<(String, Vec<(String, String, Option<Vec<u8>>, Option<String>)>, i64, Option<String>)>,
     storage_cache: Later<u64>,
     rx_names: HashMap<String, String>,
-    pending_fly: Option<(Moment, egui::Pos2)>,
+    pending_fly: Option<fx::Launch>,
     /// when the send button's plane left (it's hidden, then pops back)
     plane_launch: Option<Moment>,
     bubble_rects: HashMap<i64, egui::Rect>,
@@ -476,7 +489,6 @@ pub struct App {
     group_desc_edit: Option<String>,
     info_tab: u8,
     privacy: Vec<(String, String)>,
-    attach_view_once: bool,
     app_lock: Option<String>,
     locked: bool,
     lock_input: String,
@@ -524,7 +536,6 @@ pub struct App {
     /// sticker info card: (chat, message id, opened at)
     sticker_view: Option<(String, String, f64)>,
     /// animated sticker being made: (chat to send it to, result)
-    anim_making: Option<(String, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
     /// the last typing indicator per chat (kept while its bubble shrinks away)
     last_typer: Option<(String, (String, Option<String>, bool))>,
     /// a chat you send to moves to the top of the list (Settings → Chats)
@@ -625,6 +636,7 @@ impl App {
         // one "Size" setting scales everything (text and layout together, so nothing overlaps)
         let zoom: f32 = kv("ui_size").or_else(|| kv("zoom")).and_then(|v| v.parse().ok()).unwrap_or(1.0f32).clamp(0.75, 1.75);
         cc.egui_ctx.set_zoom_factor(zoom);
+        picker::CUSTOM_ON_PHOTOS.store(kv("custom_on_photos").as_deref() != Some("0"), Ordering::Relaxed);
         picker::EMOJI_STYLE.store(kv("emoji_set").and_then(|v| v.parse().ok()).unwrap_or(0), Ordering::Relaxed);
         let wallpaper: u8 = kv("wallpaper").and_then(|v| v.parse().ok()).unwrap_or(0);
         let packs_init = crate::db_extra::packs(&db);
@@ -655,7 +667,13 @@ impl App {
         fonts::load(&db);
         setup_fonts(&cc.egui_ctx, FONT_SCALE);
         apply_visuals(&cc.egui_ctx);
-        let send_anim: u8 = kv("send_anim").and_then(|v| v.parse().ok()).unwrap_or(0);
+        // "Lift" came with 0.11 as the new standard
+        if kv("send_lift").is_none() {
+            let _ = db::kv_set(&db, "send_lift", "1");
+            let _ = db::kv_set(&db, "send_anim", "7");
+        }
+        let send_anim: u8 = kv("send_anim").and_then(|v| v.parse().ok()).unwrap_or(7);
+        let media_hd = kv("media_hd").as_deref() != Some("0");
         // 0.10 made every animation anew: everyone sees them once, "Reduced" and "Off" stay a
         // click away in the settings
         if kv("anim_new").is_none() {
@@ -782,7 +800,10 @@ impl App {
             chat_search: None,
             viewer: None,
             attachments: vec![],
-            attach_caption: String::new(),
+            media: HashMap::new(),
+            media_hd,
+            media_errors: Default::default(),
+            composer_at: egui::Pos2::ZERO,
             mentions: HashMap::new(),
             mention_fetch: None,
             flash: None,
@@ -811,6 +832,9 @@ impl App {
             attach_open: false,
             attach_dialog_state: attach::AttachDialog::None,
             sticker_maker: None,
+            sound_wait: None,
+            #[cfg(feature = "demo")]
+            demo_reload: None,
             focus_composer: false,
             refreshed_avatars: HashSet::new(),
             aspect: HashMap::new(),
@@ -851,7 +875,6 @@ impl App {
             group_desc_edit: None,
             info_tab: 0,
             privacy: vec![],
-            attach_view_once: false,
             app_lock: app_lock.clone(),
             locked: app_lock.is_some(),
             lock_input: String::new(),
@@ -893,7 +916,6 @@ impl App {
             lock_prompt: None,
             recent_first,
             sticker_view: None,
-            anim_making: None,
             last_typer: None,
             bump_on_send: bump_on_send,
             list_to_top: false,
@@ -1097,6 +1119,7 @@ impl App {
             UiEvent::StickerFailed(sha) => {
                 self.sticker_failed.insert(sha);
             }
+            UiEvent::StickerSound { id, path } => self.sticker_sound_ready(id, path),
             UiEvent::GroupInfo { jid, description, members } => self.group_info = Some((jid, description, members)),
             UiEvent::Presence { jid, online, last_seen } => {
                 self.presence.insert(jid, (online, last_seen));
@@ -1139,6 +1162,7 @@ impl App {
             self.extents.clear();
             self.save_draft();
             self.composer = self.drafts.get(jid).cloned().unwrap_or_default();
+            self.media_resume(jid);
             self.reply_to = None;
             self.editing = None;
             self.chat_search = None;
@@ -1253,6 +1277,7 @@ impl App {
     }
 
     fn save_draft(&mut self) {
+        self.media_park();
         if let Some(old) = self.open.clone() {
             let d = if self.editing.is_some() { String::new() } else { self.composer.trim_end().to_string() };
             let k = format!("draft:{old}");
@@ -1283,10 +1308,11 @@ impl App {
         let now = Moment::now();
         for m in msgs.iter().filter(|m| m.rowid > self.max_rowid) {
             if m.from_me
-                && let Some((t, p)) = self.pending_fly.take()
-                && t.elapsed() < Duration::from_secs(3)
+                && let Some(mut l) = self.pending_fly.take()
+                && l.at.elapsed() < Duration::from_secs(8)
             {
-                self.fly.insert(m.rowid, (Moment::now(), p));
+                l.at = Moment::now();
+                self.fly.insert(m.rowid, std::rc::Rc::new(l));
                 continue;
             }
             self.appear.insert(m.id.clone(), now);
@@ -1379,7 +1405,7 @@ impl App {
         let (cmd, alt, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.alt, i.modifiers.shift));
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
         if pressed(Key::Escape) {
-            if self.viewer.is_some() || self.forward.is_some() || self.confirm_delete.is_some() || !self.attachments.is_empty() {
+            if self.viewer.is_some() || self.forward.is_some() || self.confirm_delete.is_some() || self.media_open() {
                 // overlays handle their own Esc
             } else if self.chat_search.is_some() {
                 self.chat_search = None;
@@ -1583,19 +1609,6 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(260));
             }
         }
-        if let Some((chat, rx)) = &self.anim_making
-            && let Ok(res) = rx.try_recv()
-        {
-            let chat = chat.clone();
-            self.anim_making = None;
-            match res {
-                Ok(path) => {
-                    let _ = self.cmd.send(Cmd::SendNewSticker { chat: Some(chat), path });
-                    self.toast("Animated sticker sent".into());
-                }
-                Err(e) => self.toast(format!("Couldn't make the sticker: {e}")),
-            }
-        }
         if self.msgs_dirty {
             self.reload_msgs();
             self.msgs_dirty = false;
@@ -1759,6 +1772,7 @@ impl App {
             }
         }
         self.shortcuts(&ctx);
+        self.media_take_in(&ctx);
 
         let mut main_area = ctx.content_rect();
         match self.phase {
@@ -1869,7 +1883,6 @@ impl App {
         self.sticker_maker_ui(&ctx);
         self.forward_dialog(&ctx);
         self.delete_dialog(&ctx);
-        self.attach_dialog(&ctx);
         self.viewer_ui(&ctx);
         self.take_opened_video();
         self.video_overlay(&ctx);
@@ -2453,10 +2466,14 @@ impl App {
         } else {
             egui::Frame::new().fill(HEADER()).inner_margin(Margin { left: 16, right: 10, top: 9, bottom: 9 }).stroke(Stroke::new(1.0, LINE()))
         };
+        let sending = self.media_open();
         dock(ui, true, "chat_header", overlay, head_frame, |ui| {
                 let gslot = style::glass_slot(ui);
                 let bar_slot = ui.painter().add(egui::Shape::Noop);
                 style::set_on_dark(style::bar_is_dark());
+                if sending {
+                    self.media_bar(ui, &chat);
+                } else {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
                     self.paint_avatar(ui, r.center(), 21.0, &chat, &title, is_group);
@@ -2509,6 +2526,7 @@ impl App {
                         });
                     });
                 });
+                }
                 style::set_on_dark(false);
                 {
                     let r = ui.min_rect();
@@ -2522,7 +2540,7 @@ impl App {
                     let r = egui::Rect::from_min_max(r.min - Vec2::new(16.0, 9.0), r.max + Vec2::new(10.0, 9.0));
                     ui.painter().set(sl, style::glass_shape_ex(r, 20.0, style::bar_tint(), style::Glass::Bar, 1.0));
                 }
-                if overlay {
+                if overlay && !sending {
                     // search bar and pinned message ride along under the floating header
                     if self.chat_search.is_some() {
                         self.chat_search_bar(ui, &chat);
@@ -2545,8 +2563,13 @@ impl App {
                 return;
             }
             self.composer_banner(ui);
-            self.scheduled_bar(ui, &chat);
-            self.composer_link_preview(ui);
+            if sending {
+                self.media_strip(ui, &chat);
+            } else {
+                self.scheduled_bar(ui, &chat);
+                self.composer_link_preview(ui);
+            }
+            let sending = self.media_open();
             ui.horizontal(|ui| {
                 let btn = 46.0;
                 let pill_w = ui.available_width() - btn - 10.0;
@@ -2572,14 +2595,21 @@ impl App {
                             if eb.clicked() {
                                 self.picker = if emoji_on { None } else { Some(self.picker_last) };
                             }
-                            let clip = icon_btn(ui, icons::PAPERCLIP, 22.0, "Attach", self.attach_open);
+                            let clip = icon_btn(ui, if sending { icons::PLUS } else { icons::PAPERCLIP }, 22.0, if sending { "Add more photos or files" } else { "Attach" }, self.attach_open);
                             if clip.clicked() {
-                                self.attach_open = !self.attach_open;
+                                if sending {
+                                    self.pick_media();
+                                } else {
+                                    self.attach_open = !self.attach_open;
+                                }
                             }
                             self.attach_menu(ui.ctx(), clip.rect, &chat);
                             ui.add_space(4.0);
-                            let w = ui.available_width();
+                            // HD and view once stand at the end of a caption
+                            let w = ui.available_width() - if sending { 80.0 } else { 0.0 };
                             let spell_on = self.spellcheck;
+                            // the words just sent are still lifting off here
+                            let leaving = self.pending_fly.is_some() || self.fly.values().any(|l| l.at.secs() < 0.16);
                             // centre the text on the icon buttons, whatever the style's font
                             let row_h = ui.fonts_mut(|f| f.row_height(&FontId::proportional(15.5)));
                             let pad = ((eb.rect.height().max(clip.rect.height()) - row_h) / 2.0).round().clamp(4.0, 20.0) as i8;
@@ -2587,7 +2617,7 @@ impl App {
                             let out = egui::TextEdit::multiline(&mut self.composer)
                                     .layouter(&mut layouter)
                                     .id(egui::Id::unique("composer"))
-                                    .hint_text(RichText::new("Message").color(MUTED()))
+                                    .hint_text(RichText::new(if sending { "Add a caption…" } else if leaving { "" } else { "Message" }).color(MUTED()))
                                     .frame(egui::Frame::NONE.inner_margin(Margin::symmetric(0, pad)))
                                     .font(FontId::proportional(15.5))
                                     .desired_rows(1)
@@ -2595,6 +2625,7 @@ impl App {
                                     .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter))
                                     .show(ui);
                             let resp = out.response.response.clone();
+                            self.composer_at = out.galley_pos;
                             self.spell_menu(&resp, &out.galley, out.galley_pos);
                             let shown = self.composer.clone();
                             self.paint_composer_emoji(ui, &shown, &out.galley, out.galley_pos, resp.rect);
@@ -2627,6 +2658,18 @@ impl App {
                             if send_now {
                                 resp.request_focus();
                             }
+                            if sending {
+                                let hd = self.media_hd;
+                                if letter_btn(ui, "HD", hd, if hd { "HD: photos go out sharp (click for standard quality, smaller files)" } else { "Standard quality (click for HD)" }) {
+                                    self.media_hd = !hd;
+                                    let _ = db::kv_set(&self.db, "media_hd", if hd { "0" } else { "1" });
+                                }
+                                if let Some(d) = self.media.get_mut(&chat)
+                                    && letter_btn(ui, "1", d.once, if d.once { "View once is on: they can open it one time" } else { "View once" })
+                                {
+                                    d.once = !d.once;
+                                }
+                            }
                         });
                     });
                 // the picker floats above the whole box, however many lines it has
@@ -2641,7 +2684,7 @@ impl App {
                     ui.painter().set(s, style::glass_shape_ex(pill.response.rect, lk.pill.min(23) as f32, style::bar_tint(), style::Glass::Bar, 1.0));
                 }
                 // the round action button
-                let empty = self.composer.trim().is_empty();
+                let empty = self.composer.trim().is_empty() && !sending;
                 let (r, b) = ui.allocate_exact_size(Vec2::splat(btn), Sense::click());
                 let r = egui::Rect::from_center_size(egui::pos2(r.center().x, pill.response.rect.center().y), r.size());
                 self.send_btn = r.center();
@@ -2699,7 +2742,11 @@ impl App {
                     p.add(egui::epaint::TextShape::new(tl, g, Color32::WHITE).with_angle(ang));
                 }
                 let tip = if empty { "Record voice message" } else { "Send (Enter) · right-click to schedule" };
-                if !empty {
+                let tip = if sending { "Send (Enter)" } else { tip };
+                if sending {
+                    self.media_count(ui, o + Vec2::new(16.0, -16.0), &chat);
+                }
+                if !empty && !sending {
                     b.context_menu(|ui| {
                         if menu_item(ui, icons::CLOCK, "Schedule message…", false) {
                             self.org.schedule = Some((chat.clone(), self.composer.trim().to_string(), "09:00".into(), 1));
@@ -2721,7 +2768,12 @@ impl App {
         });
         // emoji & stickers: a floating card above the message box (drawn as its own layer)
         self.picker_popup(&ctx, &chat);
+        if send_now && self.media_open() {
+            self.media_send(&chat);
+            send_now = false;
+        }
         if send_now {
+            let typed = self.composer.trim_end().to_string();
             let mut text = self.composer.trim().to_string();
             // "@Name" picked from the list → "@number" for WhatsApp (longest names first)
             let mut picked: Vec<(String, String)> = self.mentions.iter().map(|(l, j)| (l.clone(), j.clone())).collect();
@@ -2740,11 +2792,11 @@ impl App {
                     let link = self.take_composer_preview();
                     let _ = self.cmd.send(Cmd::OpenedChat(chat.clone())); // replying reads the chat
                     let _ = self.cmd.send(Cmd::SendText { chat: chat.clone(), text, reply_to: self.reply_to.take(), mentions, preview: link });
-                    self.pending_fly = Some((Moment::now(), self.send_btn));
+                    let wrap = (self.send_btn.x - 34.0 - self.composer_at.x).max(80.0);
+                    self.launch(fx::From::Text { text: typed, at: self.composer_at, wrap }, None);
                     if self.bump_on_send && !self.chats.first().is_some_and(|c| c.jid == chat) {
                         self.list_to_top = true;
                     }
-                    self.plane_launch = Some(Moment::now());
                 }
                 self.unread_marker = None;
                 self.scroll_bottom = true;
@@ -2763,6 +2815,21 @@ impl App {
             let _ = self.cmd.send(Cmd::Typing { chat: chat.clone(), state: 0 });
         }
 
+        if self.media_open() {
+            // photos to send take the place of the messages
+            let stage = ui.available_rect_before_wrap();
+            let stage = if overlay { egui::Rect::from_min_max(stage.min + Vec2::new(0.0, dock_height(&ctx, "chat_header") + 4.0), stage.max - Vec2::new(0.0, dock_height(&ctx, "composer"))) } else { stage };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(stage), |ui| self.media_stage(ui, &chat));
+            return;
+        }
+        if let Some(l) = &self.pending_fly {
+            if l.at.elapsed() > Duration::from_secs(8) {
+                self.pending_fly = None;
+            } else if self.anim != AnimLevel::Off {
+                fx::waiting(&ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("fly_wait"))), self.send_anim, l);
+                ctx.request_repaint();
+            }
+        }
         if !overlay {
             if self.chat_search.is_some() {
                 egui::Panel::top("chat_search").frame(egui::Frame::new()).show(ui, |ui| self.chat_search_bar(ui, &chat));
@@ -3094,12 +3161,12 @@ impl App {
         }
         // own sent messages: fly out of the send button (see fx::fly_copy / fly_extras)
         let style = self.send_anim;
-        let fly = self.fly.get(&m.rowid).copied().filter(|_| self.anim != AnimLevel::Off);
-        let fly_t = fly.map(|(t, _)| t.elapsed().as_secs_f32() / fx::fly_secs(style));
-        if fly_t.is_some_and(|t| t >= 1.0) {
+        let fly = self.fly.get(&m.rowid).cloned().filter(|_| self.anim != AnimLevel::Off);
+        let fly_t = fly.as_ref().map(|l| l.at.secs());
+        let flying = fly.as_ref().is_some_and(|l| l.at.secs() < l.secs(style));
+        if !flying {
             self.fly.remove(&m.rowid);
         }
-        let flying = fly_t.is_some_and(|t| t < 1.0);
         let flash = self.flash.as_ref().filter(|(id, _)| *id == m.id).map(|(_, t)| t.elapsed().as_secs_f32());
         // groups: sender's picture next to their messages (on the first of a run, like WhatsApp)
         let gutter = if is_group && !m.from_me { 38.0 } else { 0.0 };
@@ -3199,13 +3266,14 @@ impl App {
             self.hover_msg_next = Some(m.id.clone());
         }
         // the flight: extra shapes on a foreground layer + a transformed copy of the bubble
-        if let (Some((_, from)), Some(t)) = (fly, fly_t)
-            && t < 1.0
+        if let (Some(l), Some(t)) = (fly, fly_t)
+            && flying
         {
             let fill = if m.from_me { BUBBLE_OUT() } else { BUBBLE_IN() };
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("fly_fx", m.rowid))));
-            fx::fly_extras(&painter, style, t, from, r.rect, fill);
-            if let Some((xf, opacity)) = fx::fly_copy(style, t, from, r.rect) {
+            let media = self.media_rects.get(&m.id).copied().unwrap_or(r.rect);
+            fx::fly_extras(&painter, style, t, &l, r.rect, media, fill);
+            if let Some((xf, opacity)) = fx::fly_copy(style, t, &l, r.rect, media) {
                 let layer = egui::Id::unique(("fly", m.rowid));
                 let mut dummy = vec![];
                 let area = egui::Area::new(layer).fixed_pos(r.rect.min).order(egui::Order::Foreground).interactable(false).show(ctx, |ui| {
@@ -3247,6 +3315,8 @@ impl App {
             h.finish()
         };
         let swap = self.pop_in(ctx, ("content", &m.id, changed), 0.35).min(1.0);
+        // (a message on its way in is all there from the start)
+        let swap = if self.fly.contains_key(&m.rowid) { 1.0 } else { swap };
         let lk = look();
         let apple_style = style::style() == 5;
         let tail = (if apple_style { self.run_last } else { first }) && !sticker_only && lk.tails;
@@ -3347,7 +3417,15 @@ impl App {
             if style::style() == 1 {
                 // liquid glass bubble (outgoing tinted with the accent): bends the chat background
                 let tint = if flash.is_some() { fill } else if m.from_me { BUBBLE_OUT() } else { BUBBLE_IN() };
-                painter.set(bg_slot, style::glass_bubble(rect, cr, tint));
+                // (glass doesn't fade by itself like everything else)
+                let mut glass = style::glass_bubble(rect, cr, tint);
+                let k = ui.opacity();
+                if k < 0.995 {
+                    flow::fade(&mut glass, k);
+                }
+                if k > 0.005 {
+                    painter.set(bg_slot, glass);
+                }
                 return r;
             }
             if lk.hard_shadow > 0.0 {
@@ -3515,10 +3593,10 @@ impl App {
                 if self.downloads.contains(&m.id) {
                     ui.put(egui::Rect::from_center_size(resp.rect.center(), Vec2::splat(24.0)), egui::Spinner::new());
                 }
-                if m.kind == "image" {
-                    self.media_rects.insert(m.id.clone(), resp.rect);
-                }
-                if resp.clicked() {
+                self.media_rects.insert(m.id.clone(), resp.rect);
+                let sound = (m.kind == "sticker").then(|| m.text.split_once(crate::backend::SOUND_MARK)).flatten().map(|(_, t)| t.trim().to_string());
+                let heard = sound.is_some_and(|t| self.sticker_speaker(ui, resp.rect, &m.chat, &m.id, &t));
+                if resp.clicked() && !heard {
                     if waiting {
                         actions.push(Action::Download(m.id.clone(), false, true));
                     } else if m.kind == "image" {
@@ -3530,7 +3608,9 @@ impl App {
                         actions.push(Action::Open(p));
                     }
                 }
-                caption(self, ui, &m.text);
+                if m.kind != "sticker" {
+                    caption(self, ui, &m.text);
+                }
             }
             "voice" => self.voice_player_ui(ui, m, actions),
             "video" => {

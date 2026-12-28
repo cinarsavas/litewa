@@ -77,6 +77,9 @@ impl App {
                 }
                 None => fx::shimmer(ui, egui::Rect::from_center_size(r.center(), Vec2::splat(200.0)), 12.0),
             }
+            if let Some((_, t)) = m.text.split_once(crate::backend::SOUND_MARK) {
+                self.sticker_speaker(ui, r, &chat, &id, t.trim());
+            }
             ui.add_space(6.0);
             let row = |ui: &mut egui::Ui, label: &str, value: &str| {
                 ui.horizontal(|ui| {
@@ -109,13 +112,21 @@ impl App {
             }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if m.has_media && ui.button(format!("{}  Add to favourites", icons::STAR)).clicked() {
+                if m.has_media && ui.button(labeled(icons::STAR, "Add to favourites")).clicked() {
                     let _ = self.cmd.send(Cmd::SaveSticker { chat: chat.clone(), id: id.clone() });
                     self.toast("Added to favourite stickers".into());
                     self.stickers_dirty = true;
                 }
                 if let Some(p) = &m.media_path
-                    && ui.button(format!("{}  Save as…", icons::DOWNLOAD_SIMPLE)).clicked()
+                    && ui.button(labeled(icons::PENCIL_SIMPLE, "Edit")).on_hover_text("Open it in the sticker maker").clicked()
+                {
+                    let mut sm = sticker_maker::StickerMaker::new();
+                    sm.open(PathBuf::from(p), self.repaint_fn());
+                    self.sticker_maker = Some(sm);
+                    close = true;
+                }
+                if let Some(p) = &m.media_path
+                    && ui.button(labeled(icons::DOWNLOAD_SIMPLE, "Save as…")).clicked()
                     && let Some(to) = rfd::FileDialog::new().set_file_name(format!("sticker-{}.webp", &m.id[..m.id.len().min(8)])).save_file()
                 {
                     let _ = std::fs::copy(p, to);

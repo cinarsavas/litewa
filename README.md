@@ -37,10 +37,11 @@
 
 | | |
 |---|---|
-| **Messages** | Text, photos, videos, voice notes (real sound wave, 1×/1.5×/2×, seekable), documents, stickers and GIFs (animated), polls, link previews, replies, reactions, edits, deletes, view-once, disappearing messages, pinned messages, starred messages, photo albums |
+| **Messages** | Text, photos (crop, draw, write, blur and filter them before sending), videos, voice notes (real sound wave, 1×/1.5×/2×, seekable), documents, stickers and GIFs (animated), polls, link previews, replies, reactions, edits, deletes, view-once, disappearing messages, pinned messages, starred messages, photo albums |
 | **Read receipts that work** | Ticks go blue in groups only once everyone has read it. **Message info** shows who it was delivered to and read by, with times |
 | **Chats & groups** | Create and manage groups (members, admins, invite links), mute, archive, pin, block, export to .txt, pop a chat out into a small always-on-top window |
-| **Emoji & stickers** | A picker with frequently used emoji (from what you really send), skin tones and search, plus sticker favourites, recents and packs. Import sticker packs, make stickers from photos, use your own emoji images, or **turn a colour emoji font into your emoji** (e.g. Apple Color Emoji) |
+| **Emoji & stickers** | A picker with frequently used emoji (from what you really send), skin tones and search, plus sticker favourites, recents and packs. Import sticker packs, use your own emoji images (on photos too), or **turn a colour emoji font into your emoji** (e.g. Apple Color Emoji) |
+| **Sticker maker** | From photos, GIFs and videos: automatic cut-out, magic eraser, lasso, text in nine fonts, emoji, drawings, shapes, outlines, shadows and filters. Stickers can move, and carry your voice or any sound |
 | **Organise** | Chat folders, scheduled messages, reminders, quick replies (`/shortcut` + Tab), compact mode, a bubble colour per chat |
 | **Look** | 9 styles (below), accent colours with a colour picker, wallpapers for the app and per chat (fit, blur, dim), separate fonts for app text, messages and names |
 | **Sounds** | 10 message sounds, 10 ringtones, or your own files (mp3, wav, ogg, flac, m4a) |
@@ -126,7 +127,7 @@ cargo run --release              # build and run
 cargo build --profile dist       # the slower, fully optimised build used for releases
 ```
 
-`vendor/` holds lightly patched copies of `whatsapp-rust` and `wacore` (hooks for favourite-sticker sync); Cargo picks them up automatically. Releases are cross-compiled from Linux with MinGW (`x86_64-pc-windows-gnu`); `build.rs` embeds the icon and links the C++ runtime statically, so the `.exe` needs no extra DLLs. `publish.ps1` creates a GitHub release with the `.exe` attached.
+`vendor/` holds lightly patched copies of `whatsapp-rust`, `wacore` and `waproto` (favourite-sticker sync, call voice, stickers with sound); Cargo picks them up automatically. Releases are cross-compiled from Linux with MinGW (`x86_64-pc-windows-gnu`); `build.rs` embeds the icon and links the C++ runtime statically, so the `.exe` needs no extra DLLs. `publish.ps1` creates a GitHub release with the `.exe` attached.
 
 ## Credits and license
 

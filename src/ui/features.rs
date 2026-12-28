@@ -15,6 +15,8 @@ pub(crate) enum Confirm {
     GroupCall(String, String, bool),
     /// download what voice transcription needs
     GetTranscriber,
+    /// throw away photos that are being edited
+    DropMedia,
 }
 
 #[derive(Default)]
@@ -50,6 +52,7 @@ impl App {
             Confirm::RemovePack(_, n) => (format!("Remove \"{n}\"?"), "The sticker pack is removed from LiteWA.".to_string(), "Remove"),
             Confirm::GroupCall(_, n, v) => (format!("{} \"{n}\"?", if *v { "Video call" } else { "Call" }), "This rings everyone in the group.".to_string(), "Call"),
             Confirm::GetTranscriber => ("Turn voice messages into text?".to_string(), "LiteWA downloads a speech recognizer once (200 MB, from GitHub and Hugging Face). It runs on this PC: your voice messages aren't sent anywhere.".to_string(), "Download"),
+            Confirm::DropMedia => ("Discard this?".to_string(), "The photos you picked and your edits will be lost.".to_string(), "Discard"),
         };
         let harmless = matches!(c, Confirm::GroupCall(..) | Confirm::GetTranscriber);
         let mut result = None;
@@ -92,6 +95,7 @@ impl App {
                         let _ = self.cmd.send(Cmd::StartCall { chat, video });
                     }
                     Some(Confirm::GetTranscriber) => crate::transcribe::install(self.repaint_fn()),
+                    Some(Confirm::DropMedia) => self.media_drop(),
                     None => {}
                 }
             }

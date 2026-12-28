@@ -112,7 +112,7 @@ pub(crate) fn switch(ui: &mut egui::Ui, on: &mut bool, label: &str) -> bool {
     }
     p.galley(egui::pos2(r.left(), r.center().y - g.size().y / 2.0), g, TEXT());
     let track = egui::Rect::from_center_size(egui::pos2(r.right() - 22.0, r.center().y), Vec2::new(40.0, 22.0));
-    p.rect_filled(track, 11.0, SELECTED().lerp_to_gamma(ACCENT(), k));
+    p.rect_filled(track, 11.0, SELECTED().lerp_to_gamma(MUTED(), 0.35).lerp_to_gamma(ACCENT(), k));
     // the knob travels on a spring, stretches with its speed, and is held as a clear lens
     let held = flow::on(ui.ctx(), resp.id.with("held"), resp.is_pointer_button_down_on(), 0.1);
     let rest = Vec2::splat(17.0);
@@ -347,4 +347,27 @@ pub(crate) fn menu_sep(ui: &mut egui::Ui) {
 /// Pill radius: classic keeps `classic`, other styles use their own.
 pub(crate) fn look_pill(classic: f32) -> f32 {
     if super::style::style() == 0 { classic } else { super::style::look().pill as f32 }
+}
+
+/// A toggle with a letter or two in a ring ("HD", "1").
+pub(crate) fn letter_btn(ui: &mut egui::Ui, text: &str, on: bool, tip: &str) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
+    let k = flow::on(ui.ctx(), resp.id.with("on"), on, 0.18);
+    let hov = flow::on(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    let press = flow::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+    let b = egui::Rect::from_center_size(r.center(), Vec2::new(if text.len() > 1 { 28.0 } else { 22.0 }, 21.0) * (1.0 + 0.05 * hov - 0.12 * press));
+    let p = ui.painter();
+    p.rect_filled(b, if text.len() > 1 { 7.0 } else { 11.0 }, ACCENT().gamma_multiply(k));
+    p.rect_stroke(b, if text.len() > 1 { 7.0 } else { 11.0 }, Stroke::new(1.6, MUTED().lerp_to_gamma(TEXT(), hov).lerp_to_gamma(ACCENT(), k)), egui::StrokeKind::Inside);
+    p.text(b.center(), Align2::CENTER_CENTER, text, bold(12.0), MUTED().lerp_to_gamma(TEXT(), hov).lerp_to_gamma(Color32::WHITE, k));
+    resp.on_hover_text(tip).clicked()
+}
+
+/// An icon and a label for a button. (Icons need their own font: in others the same code can be
+/// a different sign.)
+pub(crate) fn labeled(icon: &str, text: &str) -> LayoutJob {
+    let mut j = LayoutJob::default();
+    j.append(icon, 0.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(ico(16.0), Color32::PLACEHOLDER) });
+    j.append(text, 7.0, egui::TextFormat { valign: Align::Center, ..egui::TextFormat::simple(FontId::proportional(14.5), Color32::PLACEHOLDER) });
+    j
 }

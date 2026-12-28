@@ -148,7 +148,7 @@ fn wall_clock(clock: &Clock, start: f64, repaint: &Arc<dyn Fn() + Send + Sync>) 
 }
 
 fn video_thread(
-    mut r: mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
+    r: mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
     tid: u32,
     rot: u8,
     start: f64,
@@ -156,9 +156,49 @@ fn video_thread(
     out: &Mutex<Option<Frame>>,
     repaint: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<()> {
+    let mut seq = 1u64;
+    let stop = || clock.stop.load(Ordering::Relaxed);
+    decode_h264(r, tid, start, &stop, &mut |pts, yuv| {
+        // wait for the clock
+        loop {
+            if stop() {
+                return false;
+            }
+            let now = clock.pos_us.load(Ordering::Relaxed) as f64 / 1e6;
+            if now + 0.005 >= pts {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(((pts - now) * 1000.0).clamp(1.0, 15.0) as u64));
+        }
+        let (w, h, px) = picture(yuv, rot);
+        *out.lock() = Some(Frame { w, h, px, seq });
+        seq += 1;
+        repaint();
+        true
+    })
+}
+
+fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, rot: u8) -> (usize, usize, Vec<u8>) {
+    use openh264::formats::YUVSource;
+    let (w, h) = yuv.dimensions();
+    let mut px = vec![0u8; w * h * 4];
+    yuv.write_rgba8(&mut px);
+    // big videos: halve on the decode thread so the window only uploads ~720p frames
+    let (w, h, px) = if w > 1400 { halve(w, h, &px) } else { (w, h, px) };
+    rotate(w, h, px, rot)
+}
+
+/// Every picture of the video from `start` seconds on, in the order they are shown, until `emit`
+/// says stop.
+fn decode_h264(
+    mut r: mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
+    tid: u32,
+    start: f64,
+    stop: &dyn Fn() -> bool,
+    show: &mut dyn FnMut(f64, &openh264::decoder::DecodedYUV<'_>) -> bool,
+) -> Result<()> {
     use openh264::OpenH264API;
     use openh264::decoder::{Decoder, DecoderConfig};
-    use openh264::formats::YUVSource;
     let track = r.tracks().get(&tid).ok_or_else(|| anyhow!("no video track"))?;
     let timescale = track.timescale().max(1) as f64;
     let sps = track.sequence_parameter_set().map_err(|e| anyhow!("{e}"))?.to_vec();
@@ -184,38 +224,14 @@ fn video_thread(
     // frames decoded before `first_key` aren't decoded at all; skip their display slots
     let skip_slots = pts_all[..(first_key - 1) as usize].len();
     let mut slots = sorted.into_iter().skip(skip_slots);
-    let mut seq = 1u64;
-
     let mut emit = |yuv: &openh264::decoder::DecodedYUV<'_>, slots: &mut dyn Iterator<Item = f64>| -> bool {
         let Some(pts) = slots.next() else { return true };
-        if pts + 0.02 < start {
-            return true; // decoding up to the seek point
-        }
-        // wait for the clock
-        loop {
-            if clock.stop.load(Ordering::Relaxed) {
-                return false;
-            }
-            let now = clock.pos_us.load(Ordering::Relaxed) as f64 / 1e6;
-            if now + 0.005 >= pts {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(((pts - now) * 1000.0).clamp(1.0, 15.0) as u64));
-        }
-        let (w, h) = yuv.dimensions();
-        let mut px = vec![0u8; w * h * 4];
-        yuv.write_rgba8(&mut px);
-        // big videos: halve on the decode thread so the window only uploads ~720p frames
-        let (w, h, px) = if w > 1400 { halve(w, h, &px) } else { (w, h, px) };
-        let (w, h, px) = rotate(w, h, px, rot);
-        *out.lock() = Some(Frame { w, h, px, seq });
-        seq += 1;
-        repaint();
-        true
+        // before `start`: only decoding up to the seek point
+        pts + 0.02 < start || show(pts, yuv)
     };
 
     for i in first_key..=n {
-        if clock.stop.load(Ordering::Relaxed) {
+        if stop() {
             return Ok(());
         }
         let Some(s) = r.read_sample(tid, i).map_err(|e| anyhow!("{e}"))? else { continue };
@@ -257,6 +273,57 @@ fn video_thread(
         }
     }
     Ok(())
+}
+
+/// Length of a video and whether it can be played here.
+pub fn video_info(path: &std::path::Path) -> Result<(f64, usize, usize)> {
+    let f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let r = mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size).map_err(|e| anyhow!("not a playable mp4: {e}"))?;
+    let t = r.tracks().values().find(|t| matches!(t.media_type(), Ok(mp4::MediaType::H264))).ok_or_else(|| anyhow!("this video uses a codec LiteWA can't play (only H.264)"))?;
+    let (w, h) = (t.width() as usize, t.height() as usize);
+    let rot = rotation(t.trak.tkhd.matrix.a, t.trak.tkhd.matrix.b);
+    Ok((r.duration().as_secs_f64(), if rot % 2 == 1 { h } else { w }, if rot % 2 == 1 { w } else { h }))
+}
+
+/// Pictures of a video between `start` and `end` seconds, at most `fps` a second and `side` pixels
+/// long: (picture, when it is shown). As fast as it decodes, not in real time.
+pub fn frames(path: &std::path::Path, start: f64, end: f64, fps: f64, side: u32) -> Result<Vec<(image::RgbaImage, f64)>> {
+    let f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let r = mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size).map_err(|e| anyhow!("not a playable mp4: {e}"))?;
+    let (tid, rot) = r
+        .tracks()
+        .values()
+        .find(|t| matches!(t.media_type(), Ok(mp4::MediaType::H264)))
+        .map(|t| (t.track_id(), rotation(t.trak.tkhd.matrix.a, t.trak.tkhd.matrix.b)))
+        .ok_or_else(|| anyhow!("this video uses a codec LiteWA can't play (only H.264)"))?;
+    let mut out: Vec<(image::RgbaImage, f64)> = vec![];
+    let mut next = start;
+    decode_h264(r, tid, start, &|| false, &mut |pts, yuv| {
+        if pts >= end && !out.is_empty() {
+            return false;
+        }
+        if pts + 0.002 >= next {
+            let (w, h, px) = picture(yuv, rot);
+            if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, px) {
+                let big = img.width().max(img.height());
+                let img = if big > side {
+                    let k = side as f32 / big as f32;
+                    image::imageops::resize(&img, ((img.width() as f32 * k) as u32).max(1), ((img.height() as f32 * k) as u32).max(1), image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                };
+                out.push((img, pts));
+            }
+            next = (next + 1.0 / fps).max(pts + 0.5 / fps);
+        }
+        true
+    })?;
+    if out.is_empty() {
+        return Err(anyhow!("couldn't read any pictures from this video"));
+    }
+    Ok(out)
 }
 
 fn rotate(w: usize, h: usize, px: Vec<u8>, q: u8) -> (usize, usize, Vec<u8>) {

@@ -1,20 +1,27 @@
-//! Sticker creator.
+//! Sticker maker.
 //!
-//! Tools: move/zoom/rotate, AI subject cut-out (U²-Net-p, runs on the CPU in the background),
-//! magic eraser (edge-aware region grow), lasso cut, erase/restore brushes, pen, draggable text
-//! and emoji, shapes, white sticker outline → 512×512 WebP under WhatsApp's 100 KB limit.
+//! From a photo, a GIF or a video: cut out the subject (U²-Net-p on the CPU, a magic eraser, a
+//! lasso, brushes), put text, emoji, drawings and shapes on it (see layers.rs), give it an
+//! outline, a shadow, a filter, let it move, and give it a sound. Comes out as the 512×512 WebP
+//! WhatsApp wants, small enough for it.
 //!
-//! Everything heavy is O(pixels): outlines and text strokes use a chamfer distance transform
-//! instead of dilation loops, text is rasterised once per change, and the canvas only
-//! re-composes when something actually changed.
+//! The picture itself is put together on the CPU once per change; everything on it are quads on
+//! the graphics card, so the canvas stays smooth while things are moved around.
 
+use super::layers::*;
 use super::*;
-use std::time::Instant;
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::{Rgba, RgbaImage};
+use std::sync::atomic::AtomicU32;
 use std::sync::mpsc::Receiver;
+use unicode_segmentation::UnicodeSegmentation;
 
 const S: u32 = 512;
+const SIDE: Vec2 = Vec2::splat(S as f32);
+/// Sounds on stickers: WhatsApp plays up to 30 seconds.
+const MAX_SOUND: f32 = 30.0;
+/// Moving stickers. WhatsApp recommends 10 seconds; what it really checks is the file size.
+const MAX_SECS: f32 = 30.0;
+const NICE_SECS: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Shape {
@@ -22,197 +29,293 @@ pub(crate) enum Shape {
     Square,
     Rounded,
     Circle,
+    Heart,
+    Star,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub(crate) enum Tool {
-    Move,
-    MagicErase,
+enum Cut {
+    Magic,
     Lasso,
     Erase,
     Restore,
-    Pen,
-}
-
-#[derive(Clone)]
-pub(crate) struct Stamp {
-    pub emoji: String,
-    pub pos: Vec2, // canvas px (0..512)
-    pub size: f32,
-}
-
-#[derive(Clone)]
-pub(crate) struct TextItem {
-    pub text: String,
-    pub pos: Vec2, // centre, canvas px
-    pub size: f32,
-    pub color: [u8; 3],
-    /// rendered bounds (canvas px), for hit testing
-    bounds: egui::Rect,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Sel {
-    Text(usize),
-    Stamp(usize),
+enum Tab {
+    Photo,
+    Cut,
+    Text,
+    Decor,
+    Draw,
+    Figure,
+    Look,
+    Move,
+    Sound,
+    Info,
 }
 
-struct Snapshot {
-    mask: Vec<u8>,
-    ink: Vec<u8>,
+const TABS: [(Tab, &str, &str); 10] = [
+    (Tab::Photo, icons::HAND_GRABBING, "Picture · drag to move, wheel to zoom"),
+    (Tab::Cut, icons::SCISSORS, "Cut out"),
+    (Tab::Text, icons::TEXT_T, "Text"),
+    (Tab::Decor, icons::SMILEY, "Emoji and stickers"),
+    (Tab::Draw, icons::PEN, "Draw"),
+    (Tab::Figure, icons::SQUARE, "Shapes"),
+    (Tab::Look, icons::PALETTE, "Outline, shape and filters"),
+    (Tab::Move, icons::LIGHTNING, "Motion and length"),
+    (Tab::Sound, icons::SPEAKER_HIGH, "Sound"),
+    (Tab::Info, icons::INFO, "Pack name and emoji"),
+];
+
+#[derive(Clone)]
+struct Sound {
+    /// 16 kHz mono
+    pcm: Arc<Vec<i16>>,
+    name: String,
+    start: f32,
+    len: f32,
+    volume: f32,
 }
 
-pub(crate) struct StickerMaker {
-    src: Option<RgbaImage>,
-    mask: Vec<u8>, // per source pixel: 255 keep, 0 erased
-    /// pen layer, canvas space, RGBA
-    ink: RgbaImage,
-    pub zoom: f32,
-    pub offset: Vec2,
-    pub rotation: f32,
-    pub shape: Shape,
-    pub outline: f32,
-    pub tolerance: f32,
-    pub brush: f32,
-    pub pen_color: [u8; 3],
-    pub pen_size: f32,
-    pub tool: Tool,
-    pub texts: Vec<TextItem>,
-    pub stamps: Vec<Stamp>,
-    sel: Option<Sel>,
-    dirty: bool,
-    out: Option<RgbaImage>,
-    tex: Option<TextureHandle>,
-    font: Option<FontArc>,
-    pub status: String,
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
-    drag: Option<Sel>,
-    lasso: Vec<egui::Pos2>,
-    last_pen: Option<egui::Pos2>,
-    ai: Option<Receiver<Result<Vec<u8>, String>>>,
-    ai_started: Option<Instant>,
-    stamp_cache: HashMap<(String, u32), RgbaImage>,
-}
-
-impl StickerMaker {
-    pub fn new() -> Self {
-        let mut sm = Self::blank();
-        // dev hook for screenshots: preload an image
-        if let Some(p) = std::env::var_os("LITEWA_STICKER_TEST")
-            && let Ok(img) = image::open(p)
-        {
-            sm.load(img);
-        }
-        sm
+impl Sound {
+    fn new(pcm: Vec<i16>, name: String) -> Self {
+        let len = (pcm.len() as f32 / 16_000.0).min(MAX_SOUND);
+        Self { pcm: Arc::new(pcm), name, start: 0.0, len, volume: 1.0 }
     }
+    fn secs(&self) -> f32 {
+        self.pcm.len() as f32 / 16_000.0
+    }
+    fn cut(&self) -> Vec<i16> {
+        let a = ((self.start * 16_000.0) as usize).min(self.pcm.len());
+        let b = (a + (self.len.min(MAX_SOUND) * 16_000.0) as usize).min(self.pcm.len());
+        let n = b - a;
+        // a few milliseconds of fade, so a cut in the middle doesn't click
+        let fade = 320.min(n / 2).max(1);
+        self.pcm[a..b]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (*s as f32 * self.volume * (i.min(n - i) as f32 / fade as f32).min(1.0)).clamp(-32_000.0, 32_000.0) as i16)
+            .collect()
+    }
+}
 
+/// Everything that makes up the sticker (big parts are shared, so copies for undo are cheap).
+#[derive(Clone)]
+struct Project {
+    /// pictures and how long each is shown (ms); more than one: a GIF or video
+    frames: Arc<Vec<(RgbaImage, u32)>>,
+    /// per pixel of the source: 255 keep, 0 cut away
+    mask: Arc<Vec<u8>>,
+    /// the same for each picture of a video (AI cut-out)
+    cuts: Option<Arc<Vec<Vec<u8>>>>,
+    zoom: f32,
+    offset: Vec2,
+    rotation: f32,
+    flip: bool,
+    shape: Shape,
+    outline: f32,
+    outline_color: Rgb,
+    shadow: bool,
+    /// behind cut-out parts
+    back: Option<Rgb>,
+    tone: Tone,
+    layers: Vec<Layer>,
+    motion: Motion,
+    strength: f32,
+    /// seconds of one round of the motion
+    period: f32,
+    /// part of a video that's used
+    trim: (f32, f32),
+    speed: f32,
+    /// forwards, then backwards
+    boomerang: bool,
+    sound: Option<Sound>,
+}
+
+impl Project {
     fn blank() -> Self {
         Self {
-            src: None,
-            mask: vec![],
-            ink: RgbaImage::new(S, S),
+            frames: Arc::new(vec![]),
+            mask: Arc::new(vec![]),
+            cuts: None,
             zoom: 1.0,
             offset: Vec2::ZERO,
             rotation: 0.0,
+            flip: false,
             shape: Shape::Free,
             outline: 10.0,
-            tolerance: 32.0,
-            brush: 24.0,
-            pen_color: [255, 59, 48],
-            pen_size: 10.0,
-            tool: Tool::Move,
-            texts: vec![],
-            stamps: vec![],
-            sel: None,
-            dirty: true,
-            out: None,
-            tex: None,
-            font: load_font(),
-            status: String::new(),
-            undo: vec![],
-            redo: vec![],
-            drag: None,
-            lasso: vec![],
-            last_pen: None,
-            ai: None,
-            ai_started: None,
-            stamp_cache: HashMap::new(),
+            outline_color: [255; 3],
+            shadow: false,
+            back: None,
+            tone: Tone::default(),
+            layers: vec![],
+            motion: Motion::Still,
+            strength: 1.0,
+            period: 1.2,
+            trim: (0.0, 0.0),
+            speed: 1.0,
+            boomerang: false,
+            sound: None,
         }
     }
 
-    pub fn load(&mut self, img: image::DynamicImage) {
-        let img = if img.width() > 1024 || img.height() > 1024 { img.thumbnail(1024, 1024) } else { img };
-        let rgba = img.to_rgba8();
-        self.mask = rgba.pixels().map(|p| p.0[3]).collect();
-        // fit: the longer side fills the canvas
-        self.zoom = S as f32 / rgba.width().max(rgba.height()) as f32;
-        self.offset = Vec2::ZERO;
-        self.rotation = 0.0;
-        self.src = Some(rgba);
-        self.ink = RgbaImage::new(S, S);
-        self.undo.clear();
-        self.redo.clear();
-        self.dirty = true;
-        self.status.clear();
+    fn dims(&self) -> Option<(usize, usize)> {
+        self.frames.first().map(|f| (f.0.width() as usize, f.0.height() as usize))
     }
-
-    pub fn has_image(&self) -> bool {
-        self.src.is_some()
+    fn source_secs(&self) -> f32 {
+        self.frames.iter().map(|f| f.1).sum::<u32>() as f32 / 1000.0
     }
-
-    fn push_undo(&mut self) {
-        self.undo.push(Snapshot { mask: self.mask.clone(), ink: self.ink.as_raw().clone() });
-        if self.undo.len() > 30 {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
+    fn film(&self) -> bool {
+        self.frames.len() > 1
     }
-
-    fn restore(&mut self, s: Snapshot) -> Snapshot {
-        let cur = Snapshot { mask: std::mem::replace(&mut self.mask, s.mask), ink: self.ink.as_raw().clone() };
-        if let Some(ink) = RgbaImage::from_raw(S, S, s.ink) {
-            self.ink = ink;
-        }
-        self.dirty = true;
-        cur
+    fn moves(&self) -> bool {
+        self.motion != Motion::Still || self.layers.iter().any(|l| l.motion != Motion::Still)
     }
-
-    fn undo(&mut self) {
-        if let Some(s) = self.undo.pop() {
-            let cur = self.restore(s);
-            self.redo.push(cur);
+    /// Length of the finished sticker (s); 0: it doesn't move.
+    fn total(&self) -> f32 {
+        if self.film() {
+            ((self.trim.1 - self.trim.0).max(0.1) / self.speed * if self.boomerang { 2.0 } else { 1.0 }).min(MAX_SECS)
+        } else if self.moves() {
+            self.period
+        } else {
+            0.0
         }
     }
-
-    fn redo(&mut self) {
-        if let Some(s) = self.redo.pop() {
-            let cur = self.restore(s);
-            self.undo.push(cur);
+    /// The picture of the source shown `t` seconds in.
+    fn frame_at(&self, t: f32) -> usize {
+        if !self.film() {
+            return 0;
         }
+        let part = (self.trim.1 - self.trim.0).max(0.1);
+        let mut s = t * self.speed;
+        if self.boomerang && s > part {
+            s = (2.0 * part - s).max(0.0);
+        }
+        let ms = ((self.trim.0 + s.min(part - 0.001)) * 1000.0) as u32;
+        let mut sum = 0;
+        for (i, f) in self.frames.iter().enumerate() {
+            sum += f.1;
+            if ms < sum {
+                return i;
+            }
+        }
+        self.frames.len() - 1
+    }
+    /// How far the motion is (0..1) `t` seconds in; rounds fit the length, so it loops.
+    fn phase(&self, t: f32) -> f32 {
+        let total = self.total().max(0.01);
+        let rounds = (total / self.period).round().max(1.0);
+        (t / total * rounds).rem_euclid(1.0)
+    }
+    /// The motion of the whole sticker.
+    fn sway(&self, phase: f32) -> Xf {
+        let room = self.motion.room(self.strength);
+        Xf::shift(-SIDE / 2.0).then(Xf::scale(room, room)).then(self.motion.at(phase, self.strength, S as f32 * room)).then(Xf::shift(SIDE / 2.0))
     }
 
-    /// canvas point → source pixel coords (unclamped, float)
-    fn to_src_f(&self, cx: f32, cy: f32) -> Option<(f32, f32)> {
-        let src = self.src.as_ref()?;
-        let (sw, sh) = (src.width() as f32, src.height() as f32);
-        let (x, y) = (cx - S as f32 / 2.0 - self.offset.x, cy - S as f32 / 2.0 - self.offset.y);
+    /// canvas point → source pixel (unclamped)
+    fn to_src_f(&self, c: Vec2) -> Option<Vec2> {
+        let (sw, sh) = self.dims()?;
+        let p = c - SIDE / 2.0 - self.offset;
         let (sn, cs) = self.rotation.sin_cos();
-        let (rx, ry) = (x * cs + y * sn, -x * sn + y * cs);
-        Some((rx / self.zoom + sw / 2.0, ry / self.zoom + sh / 2.0))
+        let r = Vec2::new(p.x * cs + p.y * sn, -p.x * sn + p.y * cs) / self.zoom;
+        Some(Vec2::new(if self.flip { -r.x } else { r.x } + sw as f32 / 2.0, r.y + sh as f32 / 2.0))
+    }
+    fn to_src(&self, c: Vec2) -> Option<(u32, u32)> {
+        let (w, h) = self.dims()?;
+        let p = self.to_src_f(c)?;
+        (p.x >= 0.0 && p.y >= 0.0 && p.x < w as f32 && p.y < h as f32).then_some((p.x as u32, p.y as u32))
     }
 
-    fn to_src(&self, cx: f32, cy: f32) -> Option<(u32, u32)> {
-        let src = self.src.as_ref()?;
-        let (u, v) = self.to_src_f(cx, cy)?;
-        (u >= 0.0 && v >= 0.0 && u < src.width() as f32 && v < src.height() as f32).then_some((u as u32, v as u32))
+    /// The picture alone: cut, shaped, coloured, with outline and shadow, 512×512.
+    fn base(&self, frame: usize) -> RgbaImage {
+        let mut out = RgbaImage::new(S, S);
+        let Some((src, _)) = self.frames.get(frame) else { return out };
+        let (w, h) = (src.width() as i32, src.height() as i32);
+        let raw = src.as_raw();
+        let cut = self.cuts.as_ref().and_then(|c| c.get(frame));
+        let edge = if self.shape == Shape::Free { 0.0 } else { self.outline };
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as u32;
+        let rows = S.div_ceil(n);
+        std::thread::scope(|sc| {
+            for (part, o) in out.as_mut().chunks_mut((rows * S * 4) as usize).enumerate() {
+                sc.spawn(move || {
+                    for (i, px) in o.chunks_exact_mut(4).enumerate() {
+                        let c = Vec2::new((i as u32 % S) as f32 + 0.5, (part as u32 * rows + i as u32 / S) as f32 + 0.5);
+                        let shape = shaped(self.shape, c, edge);
+                        if shape <= 0.0 {
+                            continue;
+                        }
+                        let mut p = Rgba([0u8; 4]);
+                        if let Some(b) = self.back {
+                            over(&mut p, b.map(|v| v as f32), 1.0);
+                        }
+                        let Some(q) = self.to_src_f(c) else { continue };
+                        let (u, v) = (q.x - 0.5, q.y - 0.5);
+                        if u > -1.0 && v > -1.0 && u < w as f32 && v < h as f32 {
+                            // between four pixels, each weighed with what's kept of it
+                            let (x0, y0) = (u.floor(), v.floor());
+                            let (tx, ty) = (u - x0, v - y0);
+                            let mut acc = [0f32; 4];
+                            for (dx, dy, wgt) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
+                                let (x, y) = (x0 as i32 + dx, y0 as i32 + dy);
+                                if x < 0 || y < 0 || x >= w || y >= h {
+                                    continue;
+                                }
+                                let j = (y * w + x) as usize;
+                                let keep = self.mask[j].min(cut.map_or(255, |c| c[j]));
+                                let a = raw[j * 4 + 3] as f32 * keep as f32 * (1.0 / 65025.0) * wgt;
+                                for k in 0..3 {
+                                    acc[k] += raw[j * 4 + k] as f32 * a;
+                                }
+                                acc[3] += a;
+                            }
+                            if acc[3] > 0.004 {
+                                over(&mut p, [acc[0] / acc[3], acc[1] / acc[3], acc[2] / acc[3]], acc[3].min(1.0));
+                            }
+                        }
+                        p.0[3] = (p.0[3] as f32 * shape) as u8;
+                        px.copy_from_slice(&p.0);
+                    }
+                });
+            }
+        });
+        self.tone.apply(&mut out);
+        if self.outline >= 1.0 || self.shadow { add_outline(&out, self.outline, self.outline_color, if self.shadow { 16.0 } else { 0.0 }) } else { out }
     }
+
+    /// The finished sticker `t` seconds in. `base`: its picture, if it's there already.
+    fn render(&self, t: f32, base: &RgbaImage) -> RgbaImage {
+        let phase = self.phase(t);
+        let moving = self.total() > 0.0;
+        let at = moving.then_some((phase, self.strength));
+        if moving && self.motion != Motion::Still {
+            let w = self.sway(phase);
+            let mut out = RgbaImage::new(S, S);
+            blit(&mut out, base, SIDE, Xf::shift(SIDE / 2.0).then(w), 1.0);
+            for l in &self.layers {
+                stamp(&mut out, l, w, at, Some((base, 1.0)));
+            }
+            out
+        } else {
+            let mut out = base.clone();
+            for l in &self.layers {
+                stamp(&mut out, l, Xf::ONE, at, Some((base, 1.0)));
+            }
+            out
+        }
+    }
+
+    // ───────────── cutting out ─────────────
 
     /// Magic eraser: grow a region from the clicked pixel. A pixel joins when it's close to the
     /// clicked colour, or close to the neighbour it was reached from (follows soft gradients like
     /// skies and walls) without drifting too far from the start colour.
-    fn magic_erase(&mut self, sx: u32, sy: u32) -> usize {
-        let Some(src) = &self.src else { return 0 };
+    fn magic_erase(&mut self, sx: u32, sy: u32, tol: f32) -> usize {
+        let frames = self.frames.clone();
+        let Some((src, _)) = frames.first() else { return 0 };
+        let mask = Arc::make_mut(&mut self.mask);
         let (w, h) = (src.width() as usize, src.height() as usize);
         let px = src.as_raw();
         let col = |i: usize| [px[i * 4] as f32, px[i * 4 + 1] as f32, px[i * 4 + 2] as f32];
@@ -223,16 +326,14 @@ impl StickerMaker {
         };
         let seed = sy as usize * w + sx as usize;
         let target = col(seed);
-        let tol = self.tolerance;
         let mut seen = vec![false; w * h];
         let mut stack = vec![seed];
         seen[seed] = true;
         let mut n = 0;
         while let Some(i) = stack.pop() {
-            self.mask[i] = 0;
+            mask[i] = 0;
             n += 1;
             let c = col(i);
-            let (x, y) = (i % w, i / w);
             let mut visit = |j: usize| {
                 if seen[j] {
                     return;
@@ -244,110 +345,42 @@ impl StickerMaker {
                     stack.push(j);
                 }
             };
-            if x > 0 {
-                visit(i - 1);
-            }
-            if x + 1 < w {
-                visit(i + 1);
-            }
-            if y > 0 {
-                visit(i - w);
-            }
-            if y + 1 < h {
-                visit(i + w);
-            }
+            around(i, w, h, &mut visit);
         }
         n
     }
 
-    /// "Plain background": magic-erase from the borders (great for screenshots / product shots).
-    pub fn auto_remove_bg(&mut self) {
-        let Some((w, h)) = self.src.as_ref().map(|s| (s.width(), s.height())) else { return };
-        self.push_undo();
-        let step = (w.max(h) / 64).max(1) as usize;
+    /// Magic-erase from the borders (great for screenshots and product shots).
+    fn erase_background(&mut self, tol: f32) {
+        let Some((w, h)) = self.dims() else { return };
+        let step = (w.max(h) / 64).max(1);
         let mut seeds = vec![];
         for x in (0..w).step_by(step) {
-            seeds.push((x, 0));
-            seeds.push((x, h - 1));
+            seeds.extend([(x, 0), (x, h - 1)]);
         }
         for y in (0..h).step_by(step) {
-            seeds.push((0, y));
-            seeds.push((w - 1, y));
+            seeds.extend([(0, y), (w - 1, y)]);
         }
         for (x, y) in seeds {
-            if self.mask[(y * w + x) as usize] != 0 {
-                self.magic_erase(x, y);
+            if self.mask[y * w + x] != 0 {
+                self.magic_erase(x as u32, y as u32, tol);
             }
         }
         self.clean_islands();
         self.feather();
-        self.dirty = true;
     }
 
-    /// Drop small leftover specks (they'd each get their own white outline).
+    /// Drop small leftover specks (they'd each get their own outline).
     fn clean_islands(&mut self) {
-        let Some(src) = &self.src else { return };
-        let (w, h) = (src.width() as usize, src.height() as usize);
-        let mut label = vec![0u32; w * h];
-        let mut sizes = vec![0usize];
-        let mut stack = vec![];
-        for start in 0..w * h {
-            if self.mask[start] < 128 || label[start] != 0 {
-                continue;
-            }
-            let id = sizes.len() as u32;
-            let mut n = 0;
-            label[start] = id;
-            stack.push(start);
-            while let Some(i) = stack.pop() {
-                n += 1;
-                let (x, y) = (i % w, i / w);
-                let mut go = |j: usize| {
-                    if label[j] == 0 && self.mask[j] >= 128 {
-                        label[j] = id;
-                        stack.push(j);
-                    }
-                };
-                if x > 0 {
-                    go(i - 1);
-                }
-                if x + 1 < w {
-                    go(i + 1);
-                }
-                if y > 0 {
-                    go(i - w);
-                }
-                if y + 1 < h {
-                    go(i + w);
-                }
-            }
-            sizes.push(n);
-        }
-        let biggest = sizes.iter().copied().max().unwrap_or(0);
-        let min = (biggest / 40).max(150);
-        for i in 0..w * h {
-            let l = label[i] as usize;
-            if l != 0 && sizes[l] < min {
-                self.mask[i] = 0;
-            } else if l == 0 && self.mask[i] < 128 && self.mask[i] > 0 {
-                // soft edge pixels next to a removed speck stay soft; isolated ones go
-                let (x, y) = (i % w, i / w);
-                let near = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)]
-                    .into_iter()
-                    .flatten()
-                    .any(|j| label[j] != 0 && sizes[label[j] as usize] >= min);
-                if !near {
-                    self.mask[i] = 0;
-                }
-            }
-        }
+        let Some((w, h)) = self.dims() else { return };
+        clean(Arc::<Vec<u8>>::make_mut(&mut self.mask), w, h);
     }
 
     /// Soften hard cut edges by one pixel.
     fn feather(&mut self) {
-        let Some(src) = &self.src else { return };
-        let (w, h) = (src.width() as usize, src.height() as usize);
-        let m = self.mask.clone();
+        let Some((w, h)) = self.dims() else { return };
+        let mask = Arc::make_mut(&mut self.mask);
+        let m = mask.clone();
         for y in 1..h.saturating_sub(1) {
             for x in 1..w.saturating_sub(1) {
                 let i = y * w + x;
@@ -356,451 +389,597 @@ impl StickerMaker {
                 }
                 let n = [m[i - 1], m[i + 1], m[i - w], m[i + w]].iter().filter(|&&v| v == 0).count();
                 if n > 0 {
-                    self.mask[i] = self.mask[i].min((255 - n as u32 * 50).max(60) as u8);
+                    mask[i] = mask[i].min((255 - n as u32 * 50).max(60) as u8);
                 }
             }
         }
     }
 
-    fn brush_at(&mut self, cx: f32, cy: f32, keep: bool) {
-        let Some((sx, sy)) = self.to_src(cx, cy) else { return };
-        let Some(src) = &self.src else { return };
-        let (w, h) = (src.width() as i32, src.height() as i32);
-        let r = (self.brush / self.zoom).max(1.0);
-        let ri = r.ceil() as i32;
-        for dy in -ri..=ri {
-            for dx in -ri..=ri {
-                let d = ((dx * dx + dy * dy) as f32).sqrt();
-                if d > r {
-                    continue;
-                }
-                let (x, y) = (sx as i32 + dx, sy as i32 + dy);
-                if x >= 0 && y >= 0 && x < w && y < h {
-                    let i = (y * w + x) as usize;
-                    // soft brush edge
-                    let soft = ((r - d) / (r * 0.25).max(1.0)).clamp(0.0, 1.0);
-                    let orig = src.as_raw()[i * 4 + 3];
-                    self.mask[i] = if keep {
-                        self.mask[i].max((orig as f32 * soft) as u8)
-                    } else {
-                        (self.mask[i] as f32 * (1.0 - soft)) as u8
-                    };
-                }
+    /// Erase (or bring back) along a line on the canvas.
+    fn brush(&mut self, a: Vec2, b: Vec2, size: f32, keep: bool) {
+        let (Some((w, h)), Some(a), Some(b)) = (self.dims(), self.to_src_f(a), self.to_src_f(b)) else { return };
+        let r = (size / self.zoom).max(1.0);
+        if keep && let Some(c) = &mut self.cuts {
+            // a video cut out by the AI: bring it back in every picture
+            for c in Arc::make_mut(c) {
+                dab(c, w, h, a, b, r, true);
             }
         }
-        self.dirty = true;
+        dab(Arc::<Vec<u8>>::make_mut(&mut self.mask), w, h, a, b, r, keep);
     }
 
-    /// Keep only what's inside the lasso (canvas-space polygon).
-    fn apply_lasso(&mut self) {
-        if self.lasso.len() < 3 {
-            self.lasso.clear();
-            return;
-        }
-        let Some(src) = &self.src else { return };
-        let (w, h) = (src.width() as usize, src.height() as usize);
-        let poly: Vec<(f32, f32)> = self.lasso.iter().filter_map(|p| self.to_src_f(p.x, p.y)).collect();
-        self.lasso.clear();
+    /// Keep only what's inside the lasso (canvas points), or cut that out.
+    fn lasso(&mut self, line: &[Vec2], keep: bool) {
+        let Some((w, h)) = self.dims() else { return };
+        let poly: Vec<Vec2> = line.iter().filter_map(|p| self.to_src_f(*p)).collect();
         if poly.len() < 3 {
             return;
         }
-        self.push_undo();
-        // scanline even-odd fill in source space
-        let mut inside = vec![false; w * h];
+        let mask = Arc::make_mut(&mut self.mask);
         for y in 0..h {
+            // even-odd fill, a row at a time
             let fy = y as f32 + 0.5;
-            let mut xs = vec![];
-            for k in 0..poly.len() {
-                let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
-                if (a.1 <= fy) != (b.1 <= fy) {
-                    xs.push(a.0 + (fy - a.1) / (b.1 - a.1) * (b.0 - a.0));
-                }
+            let mut xs: Vec<f32> = (0..poly.len())
+                .filter_map(|k| {
+                    let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+                    ((a.y <= fy) != (b.y <= fy)).then(|| a.x + (fy - a.y) / (b.y - a.y) * (b.x - a.x))
+                })
+                .collect();
+            xs.sort_by(f32::total_cmp);
+            let mut inside = vec![false; w];
+            for pair in xs.chunks_exact(2) {
+                let (a, b) = (pair[0].max(0.0).round() as usize, (pair[1].round().max(0.0) as usize).min(w));
+                inside.iter_mut().take(b).skip(a).for_each(|v| *v = true);
             }
-            xs.sort_by(|a, b| a.total_cmp(b));
-            for pair in xs.chunks(2) {
-                if let [x0, x1] = pair {
-                    let (a, b) = (x0.max(0.0).round() as usize, (x1.round().max(0.0) as usize).min(w));
-                    for x in a..b {
-                        inside[y * w + x] = true;
-                    }
+            for (x, i) in inside.into_iter().enumerate() {
+                if i != keep {
+                    mask[y * w + x] = 0;
                 }
-            }
-        }
-        for (m, keep) in self.mask.iter_mut().zip(inside) {
-            if !keep {
-                *m = 0;
             }
         }
         self.feather();
-        self.dirty = true;
     }
 
-    fn pen_line(&mut self, a: egui::Pos2, b: egui::Pos2) {
-        let r = self.pen_size / 2.0;
-        let steps = ((b - a).length() / (r * 0.4).max(0.5)).ceil().max(1.0) as i32;
-        let c = self.pen_color;
-        for s in 0..=steps {
-            let p = a + (b - a) * (s as f32 / steps as f32);
-            let ri = r.ceil() as i32 + 1;
-            for dy in -ri..=ri {
-                for dx in -ri..=ri {
-                    let (x, y) = (p.x as i32 + dx, p.y as i32 + dy);
-                    if x < 0 || y < 0 || x >= S as i32 || y >= S as i32 {
-                        continue;
-                    }
-                    let d = ((x as f32 + 0.5 - p.x).powi(2) + (y as f32 + 0.5 - p.y).powi(2)).sqrt();
-                    let a = (r + 0.5 - d).clamp(0.0, 1.0);
-                    if a > 0.0 {
-                        let px = self.ink.get_pixel_mut(x as u32, y as u32);
-                        let na = (a * 255.0) as u8;
-                        if na > px.0[3] {
-                            *px = Rgba([c[0], c[1], c[2], na]);
-                        }
-                    }
-                }
-            }
-        }
-        self.dirty = true;
-    }
-
-    /// Zoom/centre so the kept part fills the sticker (like the phone does after a cut-out).
+    /// Zoom and centre so the kept part fills the sticker (like the phone does after a cut-out).
     fn fit_to_subject(&mut self) {
-        let Some(src) = &self.src else { return };
-        let (w, h) = (src.width() as usize, src.height() as usize);
-        let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
-        for y in 0..h {
-            for x in 0..w {
-                if self.mask[y * w + x] > 128 {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x);
-                    y1 = y1.max(y);
+        let Some((w, h)) = self.dims() else { return };
+        let (mut lo, mut hi) = ((w, h), (0, 0));
+        let mut look = |m: &dyn Fn(usize) -> u8| {
+            for y in 0..h {
+                for x in 0..w {
+                    if m(y * w + x) > 128 {
+                        lo = (lo.0.min(x), lo.1.min(y));
+                        hi = (hi.0.max(x), hi.1.max(y));
+                    }
                 }
             }
+        };
+        match &self.cuts {
+            // room for the subject wherever it goes
+            Some(c) => c.iter().step_by((c.len() / 12).max(1)).for_each(|c| look(&|i| c[i].min(self.mask[i]))),
+            None => look(&|i| self.mask[i].min(self.frames[0].0.as_raw()[i * 4 + 3])),
         }
-        if x0 > x1 || y0 > y1 {
+        if lo.0 > hi.0 || lo.1 > hi.1 {
             return;
         }
-        let (bw, bh) = ((x1 - x0 + 1) as f32, (y1 - y0 + 1) as f32);
+        let (bw, bh) = ((hi.0 - lo.0 + 1) as f32, (hi.1 - lo.1 + 1) as f32);
         let room = S as f32 - 2.0 * self.outline - 36.0;
         self.zoom = (room / bw.max(bh)).clamp(0.05, 12.0);
-        let (cx, cy) = ((x0 + x1) as f32 / 2.0 + 0.5, (y0 + y1) as f32 / 2.0 + 0.5);
-        let (rx, ry) = ((cx - w as f32 / 2.0) * self.zoom, (cy - h as f32 / 2.0) * self.zoom);
+        let c = Vec2::new((lo.0 + hi.0) as f32 / 2.0 + 0.5 - w as f32 / 2.0, (lo.1 + hi.1) as f32 / 2.0 + 0.5 - h as f32 / 2.0) * self.zoom;
+        let c = Vec2::new(if self.flip { -c.x } else { c.x }, c.y);
         let (sn, cs) = self.rotation.sin_cos();
-        self.offset = -Vec2::new(rx * cs - ry * sn, rx * sn + ry * cs);
-        self.dirty = true;
+        self.offset = -Vec2::new(c.x * cs - c.y * sn, c.x * sn + c.y * cs);
     }
 
-    /// Start the AI subject cut-out in the background.
-    fn start_ai(&mut self, repaint: Arc<dyn Fn() + Send + Sync>) {
-        let Some(src) = self.src.clone() else { return };
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("sticker-ai".into())
-            .spawn(move || {
-                let r = segment::cutout(&src).map_err(|e| format!("{e:#}"));
-                let _ = tx.send(r);
-                repaint();
-            })
-            .ok();
-        self.ai = Some(rx);
-        self.ai_started = Some(Instant::now());
-        self.status = "Finding the subject…".into();
-    }
-
-    fn poll_ai(&mut self) {
-        let Some(rx) = &self.ai else { return };
-        match rx.try_recv() {
-            Ok(Ok(prob)) => {
-                self.push_undo();
-                for (m, p) in self.mask.iter_mut().zip(prob) {
-                    *m = (*m).min(p);
-                }
-                self.clean_islands();
-                self.dirty = true;
-                self.ai = None;
-                self.fit_to_subject();
-                let secs = self.ai_started.take().map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-                self.status = format!("Subject cut out in {secs:.1}s. Use Erase / Restore to touch up.");
-            }
-            Ok(Err(e)) => {
-                self.ai = None;
-                self.status = format!("Cut-out failed: {e}");
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            Err(_) => self.ai = None,
+    fn all_back(&mut self) {
+        if let Some((w, h)) = self.dims() {
+            self.mask = Arc::new(vec![255; w * h]);
+            self.cuts = None;
         }
     }
 
-    /// Render the 512×512 result.
-    fn compose(&mut self, ctx: Option<&egui::Context>) {
-        let mut out = RgbaImage::new(S, S);
-        if let Some(src) = &self.src {
-            let (sw, sh) = (src.width() as f32, src.height() as f32);
-            let srcw = src.width() as usize;
-            let raw = src.as_raw();
-            let (sn, cs) = self.rotation.sin_cos();
-            let inv = 1.0 / self.zoom;
-            let outline = if self.shape == Shape::Free { 0.0 } else { self.outline };
-            let o = out.as_mut();
-            for py in 0..S {
-                let fy = py as f32 + 0.5;
-                for px in 0..S {
-                    let fx = px as f32 + 0.5;
-                    let shape_a = match self.shape {
-                        Shape::Free | Shape::Square => 1.0,
-                        Shape::Circle => {
-                            let d = ((fx - 256.0).powi(2) + (fy - 256.0).powi(2)).sqrt();
-                            (256.0 - outline - d).clamp(0.0, 1.0)
+    // ───────────── saving ─────────────
+
+    /// As WebP: still ones under WhatsApp's 100 KB, moving ones under 500 KB. `done`: percent.
+    fn encode(&self, done: &AtomicU32) -> anyhow::Result<Vec<u8>> {
+        anyhow::ensure!(!self.frames.is_empty(), "nothing to export");
+        let total = self.total();
+        if total <= 0.0 {
+            let out = self.render(0.0, &self.base(0));
+            let mut q = 92.0;
+            loop {
+                let mem = webp::Encoder::from_rgba(out.as_raw(), S, S).encode(q);
+                if mem.len() <= STILL_BYTES || q <= 12.0 {
+                    return Ok(mem.to_vec());
+                }
+                q -= 10.0;
+            }
+        }
+        let still = (!self.film()).then(|| self.base(0));
+        let mut fps = if self.film() { (self.frames.len() as f32 / self.source_secs().max(0.1) * self.speed).clamp(5.0, 15.0) } else { 24.0f32.min(150.0 / total) };
+        let (mut q, mut soft) = (if total > NICE_SECS { 55.0 } else { 78.0 }, S);
+        for attempt in 0..9 {
+            let n = ((total * fps).round() as usize).max(2);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let made: Vec<parking_lot::Mutex<Option<RgbaImage>>> = (0..n).map(|_| parking_lot::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8)) {
+                    s.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= n {
+                                break;
+                            }
+                            let t = i as f32 / n as f32 * total;
+                            let film;
+                            let base = match &still {
+                                Some(b) => b,
+                                None => {
+                                    film = self.base(self.frame_at(t));
+                                    &film
+                                }
+                            };
+                            let mut img = self.render(t, base);
+                            if soft < S {
+                                // less detail to store: long clips still fit
+                                let small = image::imageops::resize(&img, soft, soft, image::imageops::FilterType::Triangle);
+                                img = image::imageops::resize(&small, S, S, image::imageops::FilterType::Triangle);
+                            }
+                            *made[i].lock() = Some(img);
+                            done.fetch_max(((attempt * 100 + i * 60 / n) / 3).min(90) as u32, Ordering::Relaxed);
                         }
-                        Shape::Rounded => {
-                            let r = 90.0;
-                            let (qx, qy) = ((fx - 256.0).abs() - (256.0 - outline - r), (fy - 256.0).abs() - (256.0 - outline - r));
-                            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-                            (-d).clamp(0.0, 1.0)
-                        }
-                    };
-                    if shape_a <= 0.0 {
-                        continue;
-                    }
-                    let (x, y) = (fx - 256.0 - self.offset.x, fy - 256.0 - self.offset.y);
-                    let (rx, ry) = (x * cs + y * sn, -x * sn + y * cs);
-                    let (u, v) = (rx * inv + sw / 2.0 - 0.5, ry * inv + sh / 2.0 - 0.5);
-                    if u < 0.0 || v < 0.0 || u >= sw - 1.0 || v >= sh - 1.0 {
-                        continue;
-                    }
-                    // bilinear sample with premultiplied mask
-                    let (x0, y0) = (u as usize, v as usize);
-                    let (tx, ty) = (u - x0 as f32, v - y0 as f32);
-                    let mut acc = [0f32; 4];
-                    for (dx, dy, wgt) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
-                        let i = (y0 + dy) * srcw + x0 + dx;
-                        let a = raw[i * 4 + 3] as f32 * self.mask[i] as f32 * (1.0 / 65025.0) * wgt;
-                        acc[0] += raw[i * 4] as f32 * a;
-                        acc[1] += raw[i * 4 + 1] as f32 * a;
-                        acc[2] += raw[i * 4 + 2] as f32 * a;
-                        acc[3] += a;
-                    }
-                    let a = acc[3] * shape_a;
-                    if a > 0.004 {
-                        let k = 1.0 / acc[3];
-                        let j = ((py * S + px) * 4) as usize;
-                        o[j] = (acc[0] * k) as u8;
-                        o[j + 1] = (acc[1] * k) as u8;
-                        o[j + 2] = (acc[2] * k) as u8;
-                        o[j + 3] = (a * 255.0) as u8;
-                    }
+                    });
                 }
+            });
+            let frames: Vec<(RgbaImage, u32)> = made.into_iter().filter_map(|m| m.into_inner()).enumerate().map(|(i, m)| (m, ((i + 1) as f32 * total / n as f32 * 1000.0) as u32 - (i as f32 * total / n as f32 * 1000.0) as u32)).collect();
+            let b = anim_sticker::encode(&frames, q)?;
+            log::info!("sticker: {n} pictures, quality {q}, detail {soft}: {} KB", b.len() / 1024);
+            if b.len() <= MOVING_BYTES {
+                return Ok(b);
             }
-            // pen strokes sit on the picture (inside the outline)
-            image::imageops::overlay(&mut out, &self.ink, 0, 0);
-            // white sticker outline around everything visible
-            if self.outline >= 1.0 {
-                out = add_outline(&out, self.outline);
-            }
-        }
-        // emoji stamps (decoded + scaled once per emoji/size)
-        for st in &self.stamps {
-            let sz = st.size.max(8.0) as u32;
-            let key = (st.emoji.clone(), sz);
-            if !self.stamp_cache.contains_key(&key)
-                && let Some(png) = picker::twemoji(&st.emoji)
-                && let Ok(img) = image::load_from_memory(png)
-            {
-                if self.stamp_cache.len() > 64 {
-                    self.stamp_cache.clear();
-                }
-                self.stamp_cache.insert(key.clone(), img.resize_exact(sz, sz, image::imageops::FilterType::Triangle).to_rgba8());
-            }
-            if let Some(e) = self.stamp_cache.get(&key) {
-                image::imageops::overlay(&mut out, e, (st.pos.x - sz as f32 / 2.0) as i64, (st.pos.y - sz as f32 / 2.0) as i64);
+            let over = b.len() as f32 / MOVING_BYTES as f32;
+            if q > 40.0 {
+                q = (q - if over > 2.0 { 35.0 } else { 18.0 }).max(30.0);
+            } else {
+                q = (q - 8.0).max(12.0);
+                fps = (fps * if over > 1.6 { 0.65 } else { 0.82 }).max(4.0);
+                soft = (soft * 4 / 5).max(200);
             }
         }
-        // captions (each rendered with a black outline)
-        if let Some(font) = &self.font {
-            for t in self.texts.iter_mut() {
-                if !t.text.trim().is_empty() {
-                    t.bounds = draw_text(&mut out, font, t.text.trim(), t.size, t.color, t.pos);
-                }
-            }
-        }
-        if let Some(ctx) = ctx {
-            let ci = egui::ColorImage::from_rgba_unmultiplied([S as usize, S as usize], out.as_raw());
-            match &mut self.tex {
-                Some(t) => t.set(ci, TextureOptions::LINEAR),
-                None => self.tex = Some(ctx.load_texture("sticker_maker", ci, TextureOptions::LINEAR)),
-            }
-        }
-        self.out = Some(out);
-        self.dirty = false;
-    }
-
-    /// Encode as WebP under WhatsApp's 100 KB static-sticker limit.
-    pub fn export(&mut self, dir: &std::path::Path) -> anyhow::Result<PathBuf> {
-        let out = self.out.as_ref().ok_or_else(|| anyhow::anyhow!("nothing to export"))?;
-        let mut q = 90.0;
-        let bytes = loop {
-            let mem = webp::Encoder::from_rgba(out.as_raw(), S, S).encode(q);
-            if mem.len() <= 100 * 1024 || q <= 20.0 {
-                break mem.to_vec();
-            }
-            q -= 10.0;
-        };
-        std::fs::create_dir_all(dir)?;
-        let path = dir.join(format!("made-{}.webp", chrono::Utc::now().timestamp_millis()));
-        std::fs::write(&path, bytes)?;
-        Ok(path)
-    }
-
-    fn hit(&self, p: Vec2) -> Option<Sel> {
-        if let Some(i) = self.texts.iter().rposition(|t| t.bounds.expand(8.0).contains(p.to_pos2())) {
-            return Some(Sel::Text(i));
-        }
-        self.stamps.iter().rposition(|s| (s.pos - p).length() < s.size / 2.0).map(Sel::Stamp)
+        Err(anyhow::anyhow!("too much is going on to fit into a sticker; try a shorter piece"))
     }
 }
 
-fn load_font() -> Option<FontArc> {
-    let candidates: &[&str] = if cfg!(windows) {
-        &["C:\\Windows\\Fonts\\impact.ttf", "C:\\Windows\\Fonts\\arialbd.ttf", "C:\\Windows\\Fonts\\segoeuib.ttf"]
-    } else {
-        &["/usr/share/fonts/TTF/DejaVuSans-Bold.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"]
-    };
-    for p in candidates {
-        if let Ok(b) = std::fs::read(p)
-            && let Ok(f) = FontArc::try_from_vec(b)
-        {
-            return Some(f);
-        }
+// a little room for the pack name and emoji
+const STILL_BYTES: usize = 99 * 1024;
+const MOVING_BYTES: usize = 498 * 1024;
+
+fn around(i: usize, w: usize, h: usize, f: &mut impl FnMut(usize)) {
+    let (x, y) = (i % w, i / w);
+    if x > 0 {
+        f(i - 1);
     }
-    FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok()
+    if x + 1 < w {
+        f(i + 1);
+    }
+    if y > 0 {
+        f(i - w);
+    }
+    if y + 1 < h {
+        f(i + w);
+    }
 }
 
-/// Two-pass chamfer (3-4) distance to the nearest "on" pixel, in pixels. O(n).
-fn distance_field(on: &[bool], w: usize, h: usize) -> Vec<f32> {
-    const INF: f32 = 1e9;
-    let mut d: Vec<f32> = on.iter().map(|&b| if b { 0.0 } else { INF }).collect();
-    let (a, b) = (1.0f32, std::f32::consts::SQRT_2);
-    for y in 0..h {
-        for x in 0..w {
-            let i = y * w + x;
-            let mut v = d[i];
-            if x > 0 {
-                v = v.min(d[i - 1] + a);
-            }
-            if y > 0 {
-                v = v.min(d[i - w] + a);
-                if x > 0 {
-                    v = v.min(d[i - w - 1] + b);
-                }
-                if x + 1 < w {
-                    v = v.min(d[i - w + 1] + b);
-                }
-            }
-            d[i] = v;
+fn clean(mask: &mut [u8], w: usize, h: usize) {
+    let mut label = vec![0u32; w * h];
+    let mut sizes = vec![0usize];
+    let mut stack = vec![];
+    for start in 0..w * h {
+        if mask[start] < 128 || label[start] != 0 {
+            continue;
         }
-    }
-    for y in (0..h).rev() {
-        for x in (0..w).rev() {
-            let i = y * w + x;
-            let mut v = d[i];
-            if x + 1 < w {
-                v = v.min(d[i + 1] + a);
-            }
-            if y + 1 < h {
-                v = v.min(d[i + w] + a);
-                if x + 1 < w {
-                    v = v.min(d[i + w + 1] + b);
-                }
-                if x > 0 {
-                    v = v.min(d[i + w - 1] + b);
-                }
-            }
-            d[i] = v;
-        }
-    }
-    d
-}
-
-/// White border of radius `r` around everything with alpha, under the picture.
-fn add_outline(img: &RgbaImage, r: f32) -> RgbaImage {
-    let (w, h) = (img.width() as usize, img.height() as usize);
-    let on: Vec<bool> = img.pixels().map(|p| p.0[3] >= 128).collect();
-    let d = distance_field(&on, w, h);
-    let mut out = RgbaImage::new(w as u32, h as u32);
-    for (i, p) in out.pixels_mut().enumerate() {
-        let a = (r + 0.5 - d[i]).clamp(0.0, 1.0);
-        if a > 0.0 {
-            *p = Rgba([255, 255, 255, (a * 255.0) as u8]);
-        }
-    }
-    image::imageops::overlay(&mut out, img, 0, 0);
-    out
-}
-
-/// Draws `text` centred at `center` (shrunk to fit), with a black stroke. Returns its bounds.
-fn draw_text(img: &mut RgbaImage, font: &FontArc, text: &str, size: f32, col: [u8; 3], center: Vec2) -> egui::Rect {
-    let mut scale = PxScale::from(size);
-    let sf = font.as_scaled(scale);
-    let mut width: f32 = text.chars().map(|c| sf.h_advance(font.glyph_id(c))).sum();
-    if width > 490.0 {
-        let k = 490.0 / width;
-        scale = PxScale::from(size * k);
-        width *= k;
-    }
-    let sf = font.as_scaled(scale);
-    let height = sf.ascent() - sf.descent();
-    let x0 = center.x - width / 2.0;
-    let baseline = center.y + height / 2.0 + sf.descent();
-    let stroke = (scale.y / 11.0).max(2.0);
-    let pad = stroke.ceil() as i32 + 2;
-    // local coverage buffer around the text only
-    let bx0 = (x0 as i32 - pad).max(0);
-    let by0 = ((center.y - height / 2.0) as i32 - pad).max(0);
-    let bx1 = ((x0 + width) as i32 + pad).min(S as i32);
-    let by1 = ((center.y + height / 2.0) as i32 + pad).min(S as i32);
-    let (bw, bh) = ((bx1 - bx0).max(1) as usize, (by1 - by0).max(1) as usize);
-    let mut cov = vec![0f32; bw * bh];
-    let mut x = x0;
-    for c in text.chars() {
-        let gid = font.glyph_id(c);
-        let g = gid.with_scale_and_position(scale, ab_glyph::point(x, baseline));
-        x += sf.h_advance(gid);
-        if let Some(og) = font.outline_glyph(g) {
-            let b = og.px_bounds();
-            og.draw(|gx, gy, v| {
-                let (px, py) = (b.min.x as i32 + gx as i32 - bx0, b.min.y as i32 + gy as i32 - by0);
-                if px >= 0 && py >= 0 && (px as usize) < bw && (py as usize) < bh {
-                    let i = py as usize * bw + px as usize;
-                    cov[i] = cov[i].max(v);
+        let id = sizes.len() as u32;
+        let mut n = 0;
+        label[start] = id;
+        stack.push(start);
+        while let Some(i) = stack.pop() {
+            n += 1;
+            around(i, w, h, &mut |j| {
+                if label[j] == 0 && mask[j] >= 128 {
+                    label[j] = id;
+                    stack.push(j);
                 }
             });
         }
+        sizes.push(n);
     }
-    let on: Vec<bool> = cov.iter().map(|&v| v >= 0.5).collect();
-    let d = distance_field(&on, bw, bh);
-    let blend = |p: &mut Rgba<u8>, c: [u8; 3], a: f32| {
-        let pa = p.0[3] as f32 / 255.0;
-        let na = a + pa * (1.0 - a);
-        for i in 0..3 {
-            p.0[i] = ((c[i] as f32 * a + p.0[i] as f32 * pa * (1.0 - a)) / na.max(1e-4)) as u8;
-        }
-        p.0[3] = (na * 255.0) as u8;
-    };
-    for yy in 0..bh {
-        for xx in 0..bw {
-            let i = yy * bw + xx;
-            let s = (stroke + 0.5 - d[i]).clamp(0.0, 1.0).max(cov[i]);
-            let f = cov[i];
-            if s <= 0.0 {
-                continue;
+    let biggest = sizes.iter().copied().max().unwrap_or(0);
+    let min = (biggest / 40).max(150);
+    for i in 0..w * h {
+        let l = label[i] as usize;
+        if l != 0 && sizes[l] < min {
+            mask[i] = 0;
+        } else if l == 0 && mask[i] < 128 && mask[i] > 0 {
+            // soft edge pixels next to a removed speck go with it
+            let mut near = false;
+            around(i, w, h, &mut |j| near |= label[j] != 0 && sizes[label[j] as usize] >= min);
+            if !near {
+                mask[i] = 0;
             }
-            let p = img.get_pixel_mut((bx0 + xx as i32) as u32, (by0 + yy as i32) as u32);
-            blend(p, [0, 0, 0], s);
-            blend(p, col, f);
         }
     }
-    egui::Rect::from_min_max(egui::pos2(bx0 as f32, by0 as f32), egui::pos2(bx1 as f32, by1 as f32))
+}
+
+/// A soft brush stroke in a mask.
+fn dab(mask: &mut [u8], w: usize, h: usize, a: Vec2, b: Vec2, r: f32, keep: bool) {
+    let e = b - a;
+    let l = e.length_sq().max(1e-6);
+    let lo = (a.min(b) - Vec2::splat(r)).floor().max(Vec2::ZERO);
+    let hi = (a.max(b) + Vec2::splat(r)).ceil().min(Vec2::new(w as f32, h as f32));
+    for y in lo.y as usize..hi.y.max(0.0) as usize {
+        for x in lo.x as usize..hi.x.max(0.0) as usize {
+            let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) - a;
+            let d = (p - e * (p.dot(e) / l).clamp(0.0, 1.0)).length();
+            let soft = ((r - d) / (r * 0.25).max(1.0)).clamp(0.0, 1.0);
+            let m = &mut mask[y * w + x];
+            *m = if keep { (*m).max((255.0 * soft) as u8) } else { (*m).min((255.0 * (1.0 - soft)) as u8) };
+        }
+    }
+}
+
+/// How much of a canvas point is inside the sticker's shape.
+fn shaped(s: Shape, c: Vec2, edge: f32) -> f32 {
+    let p = c - SIDE / 2.0;
+    let h = 256.0 - edge;
+    let d = match s {
+        Shape::Free => return 1.0,
+        Shape::Square => p.abs().max_elem() - h,
+        Shape::Circle => p.length() - h,
+        Shape::Rounded => {
+            let q = p.abs() - Vec2::splat(h - 90.0);
+            q.max(Vec2::ZERO).length() + q.max_elem().min(0.0) - 90.0
+        }
+        Shape::Heart => {
+            // the classic curve, sideways symmetric
+            let (x, y) = (p.x.abs() / h, -(p.y + 0.05 * h) / h);
+            let f = (x * x * 1.35 + (y * 1.22 - (x * 1.16).powf(0.667) * 0.72).powi(2)) - 0.98;
+            f * h * 0.42
+        }
+        Shape::Star => {
+            let a = p.x.atan2(-p.y);
+            let step = std::f32::consts::TAU / 5.0;
+            let k = ((a / step).rem_euclid(1.0) * 2.0 - 1.0).abs(); // 1 at a tip, 0 between
+            let (r1, r0) = (h, h * 0.52);
+            let (tip, dent) = (Vec2::new(0.0, r1), Vec2::angled(std::f32::consts::FRAC_PI_2 - step / 2.0) * r0);
+            let q = Vec2::angled(std::f32::consts::FRAC_PI_2 - (1.0 - k) * step / 2.0) * p.length();
+            let e = dent - tip;
+            let n = Vec2::new(-e.y, e.x).normalized();
+            let d = (q - tip).dot(n);
+            if (Vec2::ZERO - tip).dot(n) > 0.0 { -d } else { d }
+        }
+    };
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+// ───────────── the window ─────────────
+
+/// What a file turned out to be: its pictures, and the sound of a video.
+type Opened = Result<(Vec<(RgbaImage, u32)>, Option<Vec<i16>>, String), String>;
+/// The finished files: sticker and sound.
+type Made = Result<(PathBuf, Option<PathBuf>), String>;
+
+pub(crate) struct StickerMaker {
+    p: Project,
+    past: History<Project>,
+    tab: Tab,
+    cut: Cut,
+    lasso_out: bool,
+    tolerance: f32,
+    brush: f32,
+    pen: Pen,
+    pen_size: f32,
+    color: Rgb,
+    filled: bool,
+    rub: bool,
+    hands: Hands,
+    tiles: Tiles,
+    line: Vec<Vec2>,
+    last: Option<Vec2>,
+    /// the picture as painted, and which one it is
+    shown: Option<(usize, Arc<RgbaImage>)>,
+    tex: Option<TextureHandle>,
+    dirty: bool,
+    play: bool,
+    clock: f32,
+    strip: Vec<TextureHandle>,
+    loading: Option<Receiver<Opened>>,
+    ai: Option<(Receiver<Result<Vec<Vec<u8>>, String>>, Arc<AtomicU32>)>,
+    making: Option<(Receiver<Made>, Arc<AtomicU32>, bool)>,
+    record: Option<voice::Recorder>,
+    player: Option<voice::Player>,
+    query: String,
+    write: bool,
+    status: String,
+    pack: Option<(String, String)>,
+    tags: String,
+}
+
+impl StickerMaker {
+    pub fn new() -> Self {
+        let p = Project::blank();
+        #[allow(unused_mut)]
+        let mut sm = Self {
+            past: History::new(&p),
+            p,
+            tab: Tab::Photo,
+            cut: Cut::Magic,
+            lasso_out: false,
+            tolerance: 32.0,
+            brush: 24.0,
+            pen: Pen::Pen,
+            pen_size: 10.0,
+            color: [255, 59, 48],
+            filled: true,
+            rub: false,
+            hands: Hands::default(),
+            tiles: Tiles::default(),
+            line: vec![],
+            last: None,
+            shown: None,
+            tex: None,
+            dirty: true,
+            play: true,
+            clock: 0.0,
+            strip: vec![],
+            loading: None,
+            ai: None,
+            making: None,
+            record: None,
+            player: None,
+            query: String::new(),
+            write: false,
+            status: String::new(),
+            pack: None,
+            tags: String::new(),
+        };
+        // for screenshots: start with a picture or video
+        #[cfg(feature = "demo")]
+        if let Some(p) = std::env::var_os("LITEWA_STICKER_TEST") {
+            sm.open(PathBuf::from(p), Arc::new(|| {}));
+        }
+        sm
+    }
+
+    pub fn load(&mut self, img: image::DynamicImage) {
+        let img = if img.width() > 1024 || img.height() > 1024 { img.thumbnail(1024, 1024) } else { img };
+        self.set_frames(vec![(img.to_rgba8(), 0)], None, String::new());
+    }
+
+    fn set_frames(&mut self, frames: Vec<(RgbaImage, u32)>, sound: Option<Vec<i16>>, name: String) {
+        let (w, h) = frames[0].0.dimensions();
+        let old = std::mem::replace(&mut self.p, Project::blank());
+        // what was put on the last picture stays (a new background for the same joke)
+        self.p.layers = old.layers;
+        self.p.sound = old.sound.or(sound.map(|s| Sound::new(s, name)));
+        self.p.mask = Arc::new(vec![255; (w * h) as usize]);
+        self.p.zoom = S as f32 / w.max(h) as f32; // the longer side fills the canvas
+        self.p.frames = Arc::new(frames);
+        if self.p.film() {
+            self.p.outline = 0.0;
+            self.p.trim = (0.0, self.p.source_secs().min(NICE_SECS));
+            if let Some(s) = &mut self.p.sound {
+                s.len = s.secs().min(self.p.trim.1).min(MAX_SOUND);
+            }
+        }
+        self.past = History::new(&self.p);
+        self.strip.clear();
+        self.shown = None;
+        self.clock = 0.0;
+        self.dirty = true;
+        self.status.clear();
+    }
+
+    /// Read a picture, GIF or video in the background.
+    pub fn open(&mut self, path: PathBuf, repaint: Arc<dyn Fn() + Send + Sync>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_file(&path).map_err(|e| format!("{e:#}")));
+            repaint();
+        });
+        self.loading = Some(rx);
+        self.status = "Opening…".into();
+    }
+
+    fn has_image(&self) -> bool {
+        !self.p.frames.is_empty()
+    }
+    fn busy(&self) -> bool {
+        self.ai.is_some() || self.loading.is_some() || self.making.is_some()
+    }
+
+    fn change(&mut self) {
+        self.past.touched = true;
+        self.dirty = true;
+    }
+
+    /// Find the subject in the background, in every picture of a video.
+    fn start_ai(&mut self, repaint: Arc<dyn Fn() + Send + Sync>) {
+        let frames = self.p.frames.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = Arc::new(AtomicU32::new(0));
+        let d2 = done.clone();
+        std::thread::spawn(move || {
+            let n = frames.len();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let out: Vec<parking_lot::Mutex<Vec<u8>>> = (0..n).map(|_| Default::default()).collect();
+            let failed = parking_lot::Mutex::new(None);
+            std::thread::scope(|s| {
+                for _ in 0..n.min(std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(1, 6))) {
+                    s.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= n || failed.lock().is_some() {
+                                break;
+                            }
+                            match segment::cutout(&frames[i].0) {
+                                Ok(m) => *out[i].lock() = m,
+                                Err(e) => *failed.lock() = Some(format!("{e:#}")),
+                            }
+                            d2.fetch_max((i * 100 / n) as u32, Ordering::Relaxed);
+                            repaint();
+                        }
+                    });
+                }
+            });
+            let r = match failed.into_inner() {
+                Some(e) => Err(e),
+                None => {
+                    let raw: Vec<Vec<u8>> = out.into_iter().map(|m| m.into_inner()).collect();
+                    let (w, h) = (frames[0].0.width() as usize, frames[0].0.height() as usize);
+                    // a video: each cut leans on its neighbours, so the edge doesn't flicker
+                    let mut soft: Vec<Vec<u8>> = if n > 2 {
+                        (0..n)
+                            .map(|i| {
+                                let (a, b, c) = (&raw[i.saturating_sub(1)], &raw[i], &raw[(i + 1).min(n - 1)]);
+                                (0..b.len()).map(|k| ((a[k] as u32 + 2 * b[k] as u32 + c[k] as u32) / 4) as u8).collect()
+                            })
+                            .collect()
+                    } else {
+                        raw
+                    };
+                    soft.iter_mut().for_each(|m| clean(m, w, h));
+                    Ok(soft)
+                }
+            };
+            let _ = tx.send(r);
+            repaint();
+        });
+        self.ai = Some((rx, done));
+        self.status.clear();
+    }
+
+    fn poll(&mut self) {
+        if let Some(rx) = &self.loading
+            && let Ok(r) = rx.try_recv()
+        {
+            self.loading = None;
+            match r {
+                Ok((frames, sound, name)) => {
+                    let film = frames.len() > 1;
+                    self.set_frames(frames, sound, name);
+                    if film {
+                        self.tab = Tab::Move;
+                    }
+                }
+                Err(e) => self.status = format!("Can't open it: {e}"),
+            }
+        }
+        if let Some((rx, _)) = &self.ai
+            && let Ok(r) = rx.try_recv()
+        {
+            self.ai = None;
+            match r {
+                Ok(mut cuts) => {
+                    if cuts.len() == 1 {
+                        let c = cuts.remove(0);
+                        Arc::make_mut(&mut self.p.mask).iter_mut().zip(c).for_each(|(m, p)| *m = (*m).min(p));
+                    } else {
+                        self.p.cuts = Some(Arc::new(cuts));
+                    }
+                    if self.p.outline == 0.0 {
+                        self.p.outline = 10.0;
+                    }
+                    self.p.fit_to_subject();
+                    self.change();
+                    self.status = "Done. Touch it up with the eraser and the restore brush.".into();
+                }
+                Err(e) => self.status = format!("Cut-out failed: {e}"),
+            }
+        }
+    }
+
+    /// Write the files in the background.
+    fn make(&mut self, dir: PathBuf, send: bool, repaint: Arc<dyn Fn() + Send + Sync>) {
+        let p = self.p.clone();
+        let (pack, author) = self.pack.clone().unwrap_or_default();
+        let tags = self.tags.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done = Arc::new(AtomicU32::new(0));
+        let d2 = done.clone();
+        std::thread::spawn(move || {
+            let r = (|| -> anyhow::Result<(PathBuf, Option<PathBuf>)> {
+                std::fs::create_dir_all(&dir)?;
+                let stamp = format!("{}-{}", chrono::Utc::now().timestamp_millis(), new_id());
+                let bytes = anim_sticker::with_info(p.encode(&d2)?, &pack, &author, &tags)?;
+                let sound = match &p.sound {
+                    Some(s) => {
+                        let note = voice::encode_sound(&s.cut())?;
+                        anyhow::ensure!(note.ogg.len() <= 1_000_000, "the sound is too long");
+                        let f = dir.join(format!("sound-{stamp}.ogg"));
+                        std::fs::write(&f, note.ogg)?;
+                        Some(f)
+                    }
+                    None => None,
+                };
+                let f = dir.join(format!("made-{stamp}.webp"));
+                std::fs::write(&f, bytes)?;
+                Ok((f, sound))
+            })();
+            let _ = tx.send(r.map_err(|e| format!("{e:#}")));
+            repaint();
+        });
+        self.making = Some((rx, done, send));
+    }
+
+    fn put(&mut self, kind: Kind, at: Vec2, scale: f32) {
+        let l = Layer::new(kind, at, scale);
+        self.hands.sel = Some(l.id);
+        self.p.layers.push(l);
+        self.change();
+    }
+
+    fn put_text(&mut self) {
+        // meme places: top, bottom, middle
+        let n = self.p.layers.iter().filter(|l| matches!(l.kind, Kind::Text(_))).count();
+        let y = [70.0, 442.0, 256.0][n % 3];
+        self.put(Kind::Text(TextLayer { text: "Text".into(), font: 0, style: TextStyle::Outline, color: [255; 3], second: None, align: 1, bend: 0.0 }), Vec2::new(256.0, y), 1.3);
+        self.write = true;
+    }
+
+    fn hear(&mut self, repaint: Arc<dyn Fn() + Send + Sync>) {
+        self.clock = 0.0;
+        if let Some(s) = &self.p.sound {
+            match voice::Player::start("sticker".into(), s.cut(), repaint) {
+                Ok(p) => self.player = Some(p),
+                Err(e) => self.status = format!("Playback: {e:#}"),
+            }
+        }
+    }
+}
+
+fn open_file(path: &std::path::Path) -> anyhow::Result<(Vec<(RgbaImage, u32)>, Option<Vec<i16>>, String)> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    if matches!(ext.as_str(), "mp4" | "mov" | "m4v" | "3gp") {
+        let (secs, _, _) = crate::player::video_info(path)?;
+        let secs = secs.min(MAX_SECS as f64);
+        let fps = if secs > NICE_SECS as f64 { 10.0 } else { 15.0 };
+        let shots = crate::player::frames(path, 0.0, secs, fps, 480)?;
+        let times: Vec<f64> = shots.iter().map(|s| s.1).chain([secs.max(shots.last().map_or(0.0, |s| s.1 + 0.05))]).collect();
+        let frames = shots.into_iter().enumerate().map(|(i, s)| (s.0, (((times[i + 1] - times[i]) * 1000.0).round() as u32).max(20))).collect();
+        return Ok((frames, crate::sound::decode_file(path, MAX_SOUND).ok(), name));
+    }
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(b"GIF8") || bytes.windows(4).take(4096).any(|w| w == b"ANIM") {
+        let frames = anim_sticker::decode(&bytes, 480, MAX_SECS)?;
+        if !frames.is_empty() {
+            return Ok((frames, None, name));
+        }
+    }
+    let img = media::load_picture(&bytes).ok_or_else(|| anyhow::anyhow!("not a picture LiteWA can read"))?;
+    let img = image::DynamicImage::ImageRgba8(img);
+    let img = if img.width() > 1024 || img.height() > 1024 { img.thumbnail(1024, 1024) } else { img };
+    Ok((vec![(img.to_rgba8(), 0)], None, name))
 }
 
 /// AI subject segmentation (U²-Net-p, Apache-2.0, ~4.6 MB, pure-Rust inference via tract).
@@ -852,443 +1031,1062 @@ mod segment {
     }
 }
 
-const STAMPS: [&str; 24] = [
-    "😂", "🔥", "💀", "❤️", "👍", "😭", "😎", "🥺", "✨", "💯", "🤡", "😡", "🙏", "👀", "🎉", "⭐", "😍", "🤣", "😱", "🥳", "👑", "💔", "🤝", "😈",
-];
-const PALETTE: [[u8; 3]; 10] = [
-    [255, 255, 255], [0, 0, 0], [255, 59, 48], [255, 149, 0], [255, 204, 0], [52, 199, 89], [0, 199, 190], [0, 122, 255], [175, 82, 222], [255, 45, 85],
-];
-
 impl App {
     pub(super) fn sticker_maker_ui(&mut self, ctx: &egui::Context) {
         let Some(mut sm) = self.sticker_maker.take() else { return };
-        sm.poll_ai();
-        let mut open = true;
-        let mut send = false;
-        let mut save_only = false;
-        if sm.dirty && sm.has_image() {
-            sm.compose(Some(ctx));
+        sm.poll();
+        if sm.pack.is_none() {
+            sm.pack = Some((db::kv_get(&self.db, "sticker_pack").unwrap_or_else(|| "LiteWA".into()), db::kv_get(&self.db, "sticker_author").unwrap_or_default()));
         }
-        if sm.ai.is_some() {
+        // finished in the background
+        let made = sm.making.as_ref().and_then(|(rx, _, send)| rx.try_recv().ok().map(|r| (r, *send)));
+        if let Some((r, send)) = made {
+            sm.making = None;
+            match r {
+                Ok((path, sound)) => {
+                    let chat = if send { self.open.clone() } else { None };
+                    if chat.is_some() {
+                        // it flies from the canvas into the chat
+                        let img = sm.p.render(0.0, &sm.p.base(sm.p.frame_at(0.0)));
+                        let tex = ctx.load_texture("sticker_sent", egui::ColorImage::from_rgba_unmultiplied([S as usize, S as usize], img.as_raw()), TextureOptions::LINEAR);
+                        let at = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("sticker_canvas"))).unwrap_or(egui::Rect::from_center_size(ctx.content_rect().center(), Vec2::splat(400.0)));
+                        self.launch_picture(at, &tex);
+                        self.scroll_bottom = true;
+                    } else {
+                        self.toast("Saved to your stickers".into());
+                    }
+                    let _ = self.cmd.send(Cmd::SendNewSticker { chat, path, sound });
+                    return;
+                }
+                Err(e) => sm.status = format!("Couldn't make it: {e}"),
+            }
+        }
+        let held = ctx.input(|i| i.pointer.any_down());
+        let writing = ctx.egui_wants_keyboard_input();
+        if !writing && self.confirm.is_none() {
+            let (undo, redo, space) = ctx.input(|i| {
+                let z = i.key_pressed(Key::Z) && i.modifiers.command;
+                (z && !i.modifiers.shift, (z && i.modifiers.shift) || (i.key_pressed(Key::Y) && i.modifiers.command), i.key_pressed(Key::Space))
+            });
+            if undo || redo {
+                if undo { sm.past.undo(&mut sm.p) } else { sm.past.redo(&mut sm.p) };
+                sm.dirty = true;
+            }
+            if space {
+                sm.play = !sm.play;
+            }
+        }
+        // time
+        let total = sm.p.total();
+        if let Some(pl) = &sm.player
+            && pl.finished()
+        {
+            sm.player = None;
+        }
+        let editing = held && (sm.hands.holding() || !sm.line.is_empty() || sm.last.is_some());
+        if total > 0.0 && sm.play && !editing {
+            sm.clock = (sm.clock + ctx.input(|i| i.stable_dt).min(0.1)).rem_euclid(total);
+            ctx.request_repaint();
+        } else if total > 0.0 {
+            sm.clock = sm.clock.rem_euclid(total);
+        } else {
+            sm.clock = 0.0;
+        }
+        if sm.busy() || sm.record.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        // keyboard: undo/redo/delete selection
-        let (undo, redo, del) = ctx.input(|i| {
-            let z = i.key_pressed(Key::Z) && i.modifiers.command;
-            (z && !i.modifiers.shift, (z && i.modifiers.shift) || (i.key_pressed(Key::Y) && i.modifiers.command), i.key_pressed(Key::Delete))
-        });
-        if undo {
-            sm.undo();
-        }
-        if redo {
-            sm.redo();
-        }
-        if del && !ctx.egui_wants_keyboard_input() {
-            match sm.sel.take() {
-                Some(Sel::Text(i)) if i < sm.texts.len() => {
-                    sm.texts.remove(i);
-                    sm.dirty = true;
-                }
-                Some(Sel::Stamp(i)) if i < sm.stamps.len() => {
-                    sm.stamps.remove(i);
-                    sm.dirty = true;
-                }
-                _ => {}
+        // the picture under everything, made anew when it changed or the film went on
+        let frame = sm.p.frame_at(sm.clock);
+        if sm.has_image() && (sm.dirty || sm.shown.as_ref().is_none_or(|s| s.0 != frame)) {
+            let img = sm.p.base(frame);
+            let ci = egui::ColorImage::from_rgba_unmultiplied([S as usize, S as usize], img.as_raw());
+            match &mut sm.tex {
+                Some(t) => t.set(ci, TextureOptions::LINEAR),
+                None => sm.tex = Some(ctx.load_texture("sticker_maker", ci, TextureOptions::LINEAR)),
             }
+            sm.shown = Some((frame, Arc::new(img)));
+            sm.dirty = false;
         }
-        let repaint = self.repaint_fn();
-        let mut ai_go = false;
-        egui::Window::new(RichText::new(format!("{}  Sticker maker", icons::STICKER)).font(bold(16.0)))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                ui.horizontal_top(|ui| {
-                    // ── tool rail ──
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        let tools: [(Tool, &str, &str); 6] = [
-                            (Tool::Move, icons::HAND_GRABBING, "Move · drag to move, scroll to zoom"),
-                            (Tool::MagicErase, icons::MAGIC_WAND, "Magic eraser · click a colour to remove it"),
-                            (Tool::Lasso, icons::LASSO, "Lasso · draw around what you want to keep"),
-                            (Tool::Erase, icons::ERASER, "Eraser brush"),
-                            (Tool::Restore, icons::PAINT_BRUSH, "Restore brush · paint parts back"),
-                            (Tool::Pen, icons::PEN, "Pen · draw on the sticker"),
-                        ];
-                        for (t, g, tip) in tools {
-                            if tool_btn(ui, g, tip, sm.tool == t).clicked() {
-                                sm.tool = t;
-                                sm.lasso.clear();
+
+        let screen = ctx.content_rect();
+        let side = (screen.height() - 236.0).min(screen.width() - 470.0).clamp(240.0, 500.0);
+        let mut open = true;
+        let mut finish = None;
+        egui::Window::new(RichText::new(format!("{}  Sticker maker", icons::STICKER)).font(bold(16.0))).open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO).show(ctx, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = if side < 440.0 { 0.0 } else { 3.0 };
+                    for (t, icon, tip) in TABS {
+                        if tool_btn(ui, icon, tip, sm.tab == t).clicked() {
+                            sm.tab = t;
+                            sm.line.clear();
+                            if t == Tab::Text && sm.has_image() && !sm.p.layers.iter().any(|l| matches!(l.kind, Kind::Text(_))) {
+                                sm.put_text();
                             }
                         }
-                        ui.add_space(8.0);
-                        let busy = sm.ai.is_some();
-                        if tool_btn(ui, icons::SPARKLE, "Cut out the subject automatically (AI)", busy).clicked() && sm.has_image() && !busy {
-                            ai_go = true;
+                    }
+                });
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.set_width(side);
+                    self.sticker_canvas(ui, &mut sm, side, held);
+                    ui.add_space(6.0);
+                    if total > 0.0 {
+                        self.sticker_timeline(ui, &mut sm, side);
+                    }
+                    ui.horizontal(|ui| {
+                        let idle = !sm.busy();
+                        if ui.add_enabled(idle, egui::Button::new(labeled(icons::FOLDER_OPEN, "Open"))).on_hover_text("A photo, GIF or video").clicked()
+                            && let Some(path) = rfd::FileDialog::new().add_filter("Pictures, GIFs, videos", &["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "3gp"]).pick_file()
+                        {
+                            sm.open(path, self.repaint_fn());
                         }
-                        if tool_btn(ui, icons::TEXT_T, "Add text", false).clicked() {
-                            let n = sm.texts.len();
-                            let y = if n % 2 == 0 { 60.0 } else { 452.0 };
-                            sm.texts.push(TextItem { text: if n == 0 { "TOP TEXT".into() } else { "TEXT".into() }, pos: Vec2::new(256.0, y), size: 72.0, color: [255, 255, 255], bounds: egui::Rect::NOTHING });
-                            sm.sel = Some(Sel::Text(n));
-                            sm.dirty = true;
+                        if ui.add_enabled(idle, egui::Button::new(labeled(icons::COPY, "Paste"))).clicked() {
+                            match paste_image() {
+                                Some(p) => sm.open(p, self.repaint_fn()),
+                                None => sm.status = "No picture on the clipboard".into(),
+                            }
                         }
-                        ui.add_space(8.0);
-                        if tool_btn(ui, icons::ARROW_COUNTER_CLOCKWISE, "Undo (Ctrl+Z)", false).clicked() {
-                            sm.undo();
-                        }
-                        if tool_btn(ui, icons::ARROW_CLOCKWISE, "Redo (Ctrl+Y)", false).clicked() {
-                            sm.redo();
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (on, icon, tip, back) in [(sm.past.can_redo(), icons::ARROW_CLOCKWISE, "Redo (Ctrl+Y)", false), (sm.past.can_undo(), icons::ARROW_COUNTER_CLOCKWISE, "Undo (Ctrl+Z)", true)] {
+                                ui.scope(|ui| {
+                                    if !on {
+                                        ui.set_opacity(0.35);
+                                    }
+                                    if icon_btn(ui, icon, 19.0, tip, false).clicked() {
+                                        if back { sm.past.undo(&mut sm.p) } else { sm.past.redo(&mut sm.p) };
+                                        sm.dirty = true;
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    let note = match (&sm.making, &sm.ai) {
+                        (Some((_, d, _)), _) => format!("Making the sticker… {}%", d.load(Ordering::Relaxed)),
+                        (_, Some((_, d))) if sm.p.film() => format!("Finding the subject in every picture… {}%", d.load(Ordering::Relaxed)),
+                        (_, Some(_)) => "Finding the subject…".into(),
+                        _ => sm.status.clone(),
+                    };
+                    if !note.is_empty() {
+                        ui.label(RichText::new(note).size(12.5).color(MUTED()));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.set_width(306.0);
+                    let h = side + if total > 0.0 { 40.0 } else { -14.0 };
+                    ui.allocate_ui_with_layout(Vec2::new(306.0, h), Layout::top_down(Align::Min), |ui| {
+                        ui.set_min_height(h);
+                        egui::ScrollArea::vertical().id_salt(("sticker_side", sm.tab as u8)).max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                            ui.set_width(292.0);
+                            ui.spacing_mut().slider_width = 150.0;
+                            ui.spacing_mut().item_spacing.y = 7.0;
+                            clear_sliders(ui);
+                            self.sticker_tab_ui(ui, &mut sm);
+                        });
                     });
                     ui.add_space(6.0);
-                    // ── canvas ──
-                    ui.vertical(|ui| {
-                        let side = 500.0;
-                        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
-                        let p = ui.painter().with_clip_rect(rect);
-                        // checkerboard = transparency
-                        p.rect_filled(rect, 12.0, Color32::from_gray(60));
-                        let cell = 20.0;
-                        for iy in 0..25 {
-                            for ix in 0..25 {
-                                if (ix + iy) % 2 == 0 {
-                                    let r = egui::Rect::from_min_size(rect.min + Vec2::new(ix as f32 * cell, iy as f32 * cell), Vec2::splat(cell));
-                                    p.rect_filled(r, 0.0, Color32::from_gray(80));
-                                }
-                            }
-                        }
-                        let k = S as f32 / rect.width();
-                        let to_canvas = |q: egui::Pos2| Vec2::new((q.x - rect.left()) * k, (q.y - rect.top()) * k);
-                        let to_screen = |v: Vec2| rect.min + v / k;
-                        if let Some(t) = &sm.tex {
-                            egui::Image::new(t).paint_at(ui, rect);
-                        }
-                        if !sm.has_image() {
-                            paint_icon(&p, rect.center() - Vec2::new(0.0, 30.0), icons::IMAGES, 54.0, Color32::from_gray(200), false);
-                            p.text(rect.center() + Vec2::new(0.0, 20.0), Align2::CENTER_CENTER, "Drop a photo here", bold(18.0), Color32::WHITE);
-                            p.text(rect.center() + Vec2::new(0.0, 46.0), Align2::CENTER_CENTER, "or use Open / Paste below", FontId::proportional(14.0), Color32::from_gray(210));
-                        }
-                        if sm.ai.is_some() {
-                            // scanning shimmer while the AI runs
-                            let t = (ui.input(|i| i.time) as f32 * 0.8).fract();
-                            let y = rect.top() + rect.height() * t;
-                            p.rect_filled(rect, 0.0, Color32::from_black_alpha(80));
-                            p.add(gradient_shape(ui.ctx(), egui::Rect::from_min_max(egui::pos2(rect.left(), y - 60.0), egui::pos2(rect.right(), y)), CornerRadius::ZERO, Color32::TRANSPARENT, ACCENT().gamma_multiply(0.5)));
-                            p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(2.0, ACCENT()));
-                            p.text(rect.center(), Align2::CENTER_CENTER, "Finding the subject…", bold(18.0), Color32::WHITE);
-                        }
-                        if sm.has_image() && sm.ai.is_none() {
-                            // selection box for text / emoji
-                            match sm.sel {
-                                Some(Sel::Text(i)) if i < sm.texts.len() => {
-                                    let b = sm.texts[i].bounds;
-                                    if b.is_positive() {
-                                        let r = egui::Rect::from_min_max(to_screen(b.min.to_vec2()), to_screen(b.max.to_vec2()));
-                                        p.rect_stroke(r.expand(3.0), 6.0, Stroke::new(1.5, ACCENT()), egui::StrokeKind::Outside);
-                                    }
-                                }
-                                Some(Sel::Stamp(i)) if i < sm.stamps.len() => {
-                                    let s = &sm.stamps[i];
-                                    let r = egui::Rect::from_center_size(to_screen(s.pos), Vec2::splat(s.size / k));
-                                    p.rect_stroke(r.expand(3.0), 6.0, Stroke::new(1.5, ACCENT()), egui::StrokeKind::Outside);
-                                }
-                                _ => {}
-                            }
-                            if resp.drag_started()
-                                && let Some(q) = resp.interact_pointer_pos()
-                            {
-                                let c = to_canvas(q);
-                                sm.drag = sm.hit(c);
-                                if sm.drag.is_some() {
-                                    sm.sel = sm.drag;
-                                } else {
-                                    match sm.tool {
-                                        Tool::Erase | Tool::Restore | Tool::Pen => sm.push_undo(),
-                                        Tool::Lasso => sm.lasso = vec![c.to_pos2()],
-                                        _ => {}
-                                    }
-                                    sm.last_pen = Some(c.to_pos2());
-                                }
-                            }
-                            if resp.dragged()
-                                && let Some(q) = resp.interact_pointer_pos()
-                            {
-                                let d = resp.drag_delta() * k;
-                                let c = to_canvas(q);
-                                match sm.drag {
-                                    Some(Sel::Text(i)) if i < sm.texts.len() => {
-                                        sm.texts[i].pos += d;
-                                        sm.dirty = true;
-                                    }
-                                    Some(Sel::Stamp(i)) if i < sm.stamps.len() => {
-                                        sm.stamps[i].pos += d;
-                                        sm.dirty = true;
-                                    }
-                                    _ => match sm.tool {
-                                        Tool::Move | Tool::MagicErase => {
-                                            sm.offset += d;
-                                            sm.dirty = true;
-                                        }
-                                        Tool::Erase => sm.brush_at(c.x, c.y, false),
-                                        Tool::Restore => sm.brush_at(c.x, c.y, true),
-                                        Tool::Pen => {
-                                            let a = sm.last_pen.unwrap_or(c.to_pos2());
-                                            sm.pen_line(a, c.to_pos2());
-                                            sm.last_pen = Some(c.to_pos2());
-                                        }
-                                        Tool::Lasso => {
-                                            if sm.lasso.last().is_none_or(|l| (*l - c.to_pos2()).length() > 3.0) {
-                                                sm.lasso.push(c.to_pos2());
-                                            }
-                                        }
-                                    },
-                                }
-                            }
-                            if resp.drag_stopped() {
-                                if sm.drag.is_none() && sm.tool == Tool::Lasso {
-                                    sm.apply_lasso();
-                                }
-                                sm.drag = None;
-                                sm.last_pen = None;
-                            }
-                            if resp.clicked()
-                                && let Some(q) = resp.interact_pointer_pos()
-                            {
-                                let c = to_canvas(q);
-                                if let Some(h) = sm.hit(c) {
-                                    sm.sel = Some(h);
-                                } else {
-                                    sm.sel = None;
-                                    match sm.tool {
-                                        Tool::MagicErase => {
-                                            if let Some((sx, sy)) = sm.to_src(c.x, c.y) {
-                                                sm.push_undo();
-                                                let n = sm.magic_erase(sx, sy);
-                                                sm.clean_islands();
-                                                sm.feather();
-                                                sm.dirty = true;
-                                                sm.status = format!("Removed {n} pixels. Not enough? Raise the tolerance and click again.");
-                                            }
-                                        }
-                                        Tool::Pen => {
-                                            sm.push_undo();
-                                            sm.pen_line(c.to_pos2(), c.to_pos2());
-                                        }
-                                        Tool::Erase | Tool::Restore => {
-                                            sm.push_undo();
-                                            sm.brush_at(c.x, c.y, sm.tool == Tool::Restore);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            // lasso path
-                            if sm.lasso.len() > 1 {
-                                let pts: Vec<egui::Pos2> = sm.lasso.iter().map(|q| to_screen(q.to_vec2())).collect();
-                                p.add(egui::Shape::line(pts.clone(), Stroke::new(3.5, Color32::from_black_alpha(160))));
-                                p.add(egui::Shape::dashed_line(&pts, Stroke::new(2.0, Color32::WHITE), 6.0, 4.0));
-                            }
-                            if resp.hovered() {
-                                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-                                if scroll != 0.0 {
-                                    match sm.sel {
-                                        Some(Sel::Text(i)) if i < sm.texts.len() => sm.texts[i].size = (sm.texts[i].size * (1.0 + scroll * 0.002)).clamp(16.0, 200.0),
-                                        Some(Sel::Stamp(i)) if i < sm.stamps.len() => sm.stamps[i].size = (sm.stamps[i].size * (1.0 + scroll * 0.002)).clamp(24.0, 400.0),
-                                        _ => sm.zoom = (sm.zoom * (1.0 + scroll * 0.0015)).clamp(0.05, 12.0),
-                                    }
-                                    sm.dirty = true;
-                                }
-                                if let Some(h) = resp.hover_pos() {
-                                    match sm.tool {
-                                        Tool::Erase | Tool::Restore => {
-                                            p.circle_stroke(h, sm.brush / k, Stroke::new(2.5, Color32::from_black_alpha(140)));
-                                            p.circle_stroke(h, sm.brush / k, Stroke::new(1.2, Color32::WHITE));
-                                        }
-                                        Tool::Pen => {
-                                            let c = sm.pen_color;
-                                            p.circle_filled(h, sm.pen_size / k / 2.0, Color32::from_rgb(c[0], c[1], c[2]));
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui.button(format!("{}  Open", icons::FILE)).clicked()
-                                && let Some(path) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]).pick_file()
-                            {
-                                match image::open(&path) {
-                                    Ok(img) => sm.load(img),
-                                    Err(e) => sm.status = format!("Can't open: {e}"),
-                                }
-                            }
-                            if ui.button(format!("{}  Paste", icons::COPY)).clicked() {
-                                match paste_image().and_then(|p| image::open(p).ok()) {
-                                    Some(img) => sm.load(img),
-                                    None => sm.status = "No image on the clipboard".into(),
-                                }
-                            }
-                            if ui.add_enabled(sm.has_image(), egui::Button::new(format!("{}  Plain background", icons::SELECTION_BACKGROUND))).on_hover_text("Removes a plain / single-colour background").clicked() {
-                                sm.auto_remove_bg();
-                            }
-                        });
-                        if !sm.status.is_empty() {
-                            ui.label(RichText::new(&sm.status).size(12.5).color(MUTED()));
-                        }
-                    });
-                    ui.add_space(8.0);
-                    // ── properties ──
-                    ui.vertical(|ui| {
-                        ui.set_width(300.0);
-                        ui.spacing_mut().slider_width = 170.0;
-                        egui::ScrollArea::vertical().id_salt("sticker_maker_1146").max_height(470.0).show(ui, |ui| {
-                            // tool options
-                            match sm.tool {
-                                Tool::MagicErase => {
-                                    prop_title(ui, "Magic eraser");
-                                    ui.label(RichText::new("Click the background to remove it. Raise the tolerance to remove more.").size(12.5).color(MUTED()));
-                                    ui.add(egui::Slider::new(&mut sm.tolerance, 5.0..=120.0).text("tolerance"));
-                                }
-                                Tool::Erase | Tool::Restore => {
-                                    prop_title(ui, if sm.tool == Tool::Erase { "Eraser" } else { "Restore" });
-                                    ui.add(egui::Slider::new(&mut sm.brush, 4.0..=100.0).text("brush size"));
-                                }
-                                Tool::Pen => {
-                                    prop_title(ui, "Pen");
-                                    ui.add(egui::Slider::new(&mut sm.pen_size, 2.0..=40.0).text("size"));
-                                    if let Some(c) = palette(ui, sm.pen_color) {
-                                        sm.pen_color = c;
-                                    }
-                                }
-                                Tool::Lasso => {
-                                    prop_title(ui, "Lasso");
-                                    ui.label(RichText::new("Draw around the part you want to keep. Everything outside is removed.").size(12.5).color(MUTED()));
-                                }
-                                Tool::Move => {
-                                    prop_title(ui, "Position");
-                                    if ui.add(egui::Slider::new(&mut sm.zoom, 0.05..=6.0).logarithmic(true).text("zoom")).changed() {
-                                        sm.dirty = true;
-                                    }
-                                    let mut deg = sm.rotation.to_degrees();
-                                    if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).text("rotate °")).changed() {
-                                        sm.rotation = deg.to_radians();
-                                        sm.dirty = true;
-                                    }
-                                }
-                            }
-                            // selected text / emoji
-                            match sm.sel {
-                                Some(Sel::Text(i)) if i < sm.texts.len() => {
-                                    prop_title(ui, "Text");
-                                    let t = &mut sm.texts[i];
-                                    let mut ch = ui.add(egui::TextEdit::singleline(&mut t.text).desired_width(280.0)).changed();
-                                    ch |= ui.add(egui::Slider::new(&mut t.size, 16.0..=200.0).text("size")).changed();
-                                    if let Some(c) = palette(ui, t.color) {
-                                        t.color = c;
-                                        ch = true;
-                                    }
-                                    if ui.button(format!("{}  Delete text", icons::TRASH)).clicked() {
-                                        sm.texts.remove(i);
-                                        sm.sel = None;
-                                        ch = true;
-                                    }
-                                    if ch {
-                                        sm.dirty = true;
-                                    }
-                                }
-                                Some(Sel::Stamp(i)) if i < sm.stamps.len() => {
-                                    prop_title(ui, "Emoji");
-                                    let mut ch = ui.add(egui::Slider::new(&mut sm.stamps[i].size, 24.0..=400.0).text("size")).changed();
-                                    if ui.button(format!("{}  Delete emoji", icons::TRASH)).clicked() {
-                                        sm.stamps.remove(i);
-                                        sm.sel = None;
-                                        ch = true;
-                                    }
-                                    if ch {
-                                        sm.dirty = true;
-                                    }
-                                }
-                                _ => {}
-                            }
-                            prop_title(ui, "Shape");
-                            ui.horizontal_wrapped(|ui| {
-                                for (s, l) in [(Shape::Free, "Cut-out"), (Shape::Square, "Square"), (Shape::Rounded, "Rounded"), (Shape::Circle, "Circle")] {
-                                    if chip(ui, l, sm.shape == s).clicked() {
-                                        sm.shape = s;
-                                        sm.dirty = true;
-                                    }
-                                }
-                            });
-                            if ui.add(egui::Slider::new(&mut sm.outline, 0.0..=28.0).text("white outline")).changed() {
-                                sm.dirty = true;
-                            }
-                            prop_title(ui, "Emoji");
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::splat(2.0);
-                                for e in STAMPS {
-                                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
-                                    if resp.hovered() {
-                                        ui.painter().rect_filled(r, 8.0, SELECTED());
-                                    }
-                                    if let Some(t) = picker::twemoji(e).and_then(|png| self.texture(ctx, &format!("em:{e}"), 72, || Some(png.to_vec()))) {
-                                        egui::Image::new(&t).paint_at(ui, r.shrink(4.0));
-                                    }
-                                    if resp.clicked() {
-                                        let n = sm.stamps.len() as f32;
-                                        sm.stamps.push(Stamp { emoji: e.to_string(), pos: Vec2::new(390.0 - (n * 22.0) % 200.0, 130.0 + (n * 22.0) % 200.0), size: 120.0 });
-                                        sm.sel = Some(Sel::Stamp(sm.stamps.len() - 1));
-                                        sm.dirty = true;
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(10.0);
-                        let can_send = sm.has_image() && self.open.is_some() && sm.ai.is_none();
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 44.0), if can_send { Sense::click() } else { Sense::hover() });
-                        let a = if can_send { 1.0 } else { 0.4 };
-                        ui.painter().rect_filled(r, 22.0, ACCENT().gamma_multiply(a));
-                        ui.painter().text(r.center(), Align2::CENTER_CENTER, format!("{}  Send sticker", icons::PAPER_PLANE_RIGHT), bold(16.0), Color32::WHITE);
-                        if resp.clicked() {
-                            send = true;
-                        }
-                        ui.add_space(4.0);
-                        if ui.add_enabled(sm.has_image(), egui::Button::new("Save to my stickers").min_size(Vec2::new(300.0, 34.0))).clicked() {
-                            save_only = true;
-                        }
-                    });
+                    let can = sm.has_image() && !sm.busy();
+                    let send = can && self.open.is_some();
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 44.0), if send { Sense::click() } else { Sense::hover() });
+                    let hov = flow::on(ui.ctx(), resp.id, resp.hovered() && send, 0.12);
+                    let press = flow::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+                    let b = egui::Rect::from_center_size(r.center(), r.size() * (1.0 + 0.012 * hov - 0.035 * press));
+                    ui.painter().rect_filled(b, 22.0, ACCENT().gamma_multiply(if send { 1.0 } else { 0.4 }));
+                    if let Some((_, d, _)) = &sm.making {
+                        let k = motion::go(ui.ctx(), egui::Id::unique("sticker_done"), d.load(Ordering::Relaxed) as f32 / 100.0, Tuning::new(0.5, 1.0)).0;
+                        let full = egui::Rect::from_min_size(b.min, Vec2::new((b.width() * k).max(44.0), b.height()));
+                        ui.painter().rect_filled(full, 22.0, ACCENT());
+                        ui.painter().text(b.center(), Align2::CENTER_CENTER, "Making it…", bold(16.0), Color32::WHITE);
+                    } else {
+                        ui.painter().text(b.center(), Align2::CENTER_CENTER, format!("{}  Send sticker", icons::PAPER_PLANE_RIGHT), bold(16.0), Color32::WHITE);
+                    }
+                    if resp.clicked() {
+                        finish = Some(true);
+                    }
+                    ui.add_space(2.0);
+                    if ui.add_enabled_ui(can, |ui| ui.add_sized(Vec2::new(300.0, 32.0), egui::Button::new("Save to my stickers"))).inner.clicked() {
+                        finish = Some(false);
+                    }
                 });
             });
-        if ai_go {
-            sm.start_ai(repaint);
-        }
-        // drop an image onto the window to load it
+        });
+        // drop a file onto the window to load it
         if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf())).filter(|p| !p.as_os_str().is_empty())
-            && let Ok(img) = image::open(&p)
+            && !sm.busy()
         {
-            sm.load(img);
+            sm.open(p, self.repaint_fn());
         }
-        if send || save_only {
-            sm.sel = None;
-            sm.compose(Some(ctx));
+        sm.past.tick(&sm.p, !held && !writing);
+        if let Some(send) = finish {
+            sm.hands.sel = None;
+            sm.player = None;
             let dir = dirs::data_dir().unwrap_or_default().join("LiteWA").join("media").join("stickers-made");
-            match sm.export(&dir) {
-                Ok(path) => {
-                    let chat = if send { self.open.clone() } else { None };
-                    let _ = self.cmd.send(Cmd::SendNewSticker { chat, path });
-                    self.toast(if send { "Sticker sent".into() } else { "Saved to your stickers".into() });
-                    let c = ACCENT();
-                    let at = ctx.content_rect().center();
-                    let _ = (at, c);
-                    open = false;
-                }
-                Err(e) => sm.status = format!("Export failed: {e}"),
-            }
+            sm.make(dir, send, self.repaint_fn());
         }
         if open {
             self.sticker_maker = Some(sm);
+        }
+    }
+
+    fn sticker_canvas(&mut self, ui: &mut egui::Ui, sm: &mut StickerMaker, side: f32, held: bool) {
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::click_and_drag());
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("sticker_canvas"), rect));
+        let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        // a checkerboard shows what's see-through
+        p.rect_filled(rect, 12.0, Color32::from_gray(62));
+        let cell = side / 26.0;
+        let mut m = egui::Mesh::default();
+        for iy in 0..26 {
+            for ix in (iy % 2..26).step_by(2) {
+                m.add_colored_rect(egui::Rect::from_min_size(rect.min + Vec2::new(ix as f32, iy as f32) * cell, Vec2::splat(cell)), Color32::from_gray(80));
+            }
+        }
+        p.add(m);
+        let k = side / S as f32;
+        let view = Xf::scale(k, k).then(Xf::shift(rect.min.to_vec2()));
+        if !sm.has_image() {
+            if sm.loading.is_some() {
+                egui::Spinner::new().size(34.0).color(Color32::WHITE).paint_at(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(34.0)));
+            } else {
+                paint_icon(&p, rect.center() - Vec2::new(0.0, 34.0), icons::IMAGES, 54.0, Color32::from_gray(200), false);
+                p.text(rect.center() + Vec2::new(0.0, 18.0), Align2::CENTER_CENTER, "Drop a photo, GIF or video here", bold(17.0), Color32::WHITE);
+                p.text(rect.center() + Vec2::new(0.0, 44.0), Align2::CENTER_CENTER, "or click to pick one", FontId::proportional(14.0), Color32::from_gray(210));
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+                    && let Some(path) = rfd::FileDialog::new().add_filter("Pictures, GIFs, videos", &["png", "jpg", "jpeg", "webp", "gif", "bmp", "mp4", "mov", "m4v", "3gp"]).pick_file()
+                {
+                    sm.open(path, self.repaint_fn());
+                }
+            }
+            return;
+        }
+        // moving parts hold still while something is selected, so it can be grabbed
+        let moving = sm.play && sm.p.total() > 0.0 && sm.hands.sel.is_none() && !(held && resp.contains_pointer());
+        let phase = sm.p.phase(sm.clock);
+        let sway = if moving && sm.p.motion != Motion::Still { sm.p.sway(phase).then(view) } else { view };
+
+        // ── hands ──
+        let paints = matches!(sm.tab, Tab::Cut | Tab::Draw);
+        let t = if sm.busy() { Touched::default() } else { sm.hands.run(ui, &resp, &mut sm.p.layers, &sm.tiles, view, SIDE, !paints) };
+        if t.changed {
+            sm.past.touched = true;
+        }
+        if t.busy
+            && held
+            && !paints
+            && let Some(l) = sm.hands.sel.and_then(|s| sm.p.layers.iter().find(|l| l.id == s))
+        {
+            sm.tab = match l.kind {
+                _ if matches!(sm.tab, Tab::Move) => Tab::Move, // giving layers their motion
+                Kind::Text(_) => Tab::Text,
+                Kind::Picture(_) => Tab::Decor,
+                Kind::Figure { .. } => Tab::Figure,
+                Kind::Stroke { .. } => sm.tab,
+            };
+        }
+        sm.write |= std::mem::take(&mut sm.hands.write);
+        let back = view.back();
+        let at = resp.interact_pointer_pos().or(resp.hover_pos()).map(|m| back.apply(m.to_vec2()));
+        let down = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+        if !t.busy && !sm.busy() {
+            match sm.tab {
+                Tab::Cut => match sm.cut {
+                    Cut::Magic => {
+                        if resp.clicked()
+                            && let Some((x, y)) = at.and_then(|c| sm.p.to_src(c))
+                        {
+                            sm.p.magic_erase(x, y, sm.tolerance);
+                            sm.p.clean_islands();
+                            sm.p.feather();
+                            sm.change();
+                        } else if resp.dragged() {
+                            sm.p.offset += resp.drag_delta() / k;
+                            sm.change();
+                        }
+                    }
+                    Cut::Lasso => {
+                        if down {
+                            if let Some(c) = at
+                                && sm.line.last().is_none_or(|l| (*l - c).length() > 3.0)
+                            {
+                                sm.line.push(c);
+                            }
+                        } else if !sm.line.is_empty() {
+                            let line = std::mem::take(&mut sm.line);
+                            if line.len() > 5 {
+                                sm.p.lasso(&line, !sm.lasso_out);
+                                sm.change();
+                            }
+                        }
+                    }
+                    Cut::Erase | Cut::Restore => {
+                        if down && let Some(c) = at {
+                            let from = sm.last.unwrap_or(c);
+                            if sm.last.is_none() || (c - from).length() > 0.5 {
+                                sm.p.brush(from, c, sm.brush, sm.cut == Cut::Restore);
+                                sm.change();
+                            }
+                            sm.last = Some(c);
+                        } else {
+                            sm.last = None;
+                        }
+                    }
+                },
+                Tab::Draw => {
+                    if sm.rub {
+                        if down && let Some(c) = at {
+                            let n = sm.p.layers.len();
+                            sm.p.layers.retain(|l| match &l.kind {
+                                Kind::Stroke { pts, width, .. } => !pts.iter().any(|x| (l.place().apply(*x) - c).length() < width * l.scale / 2.0 + 9.0),
+                                _ => true,
+                            });
+                            if n != sm.p.layers.len() {
+                                sm.change();
+                            }
+                        }
+                    } else if down {
+                        if let Some(c) = at
+                            && sm.line.last().is_none_or(|l| (*l - c).length() > 2.0)
+                        {
+                            sm.line.push(c);
+                        }
+                    } else if !sm.line.is_empty() {
+                        let l = Layer::stroke(sm.pen, &std::mem::take(&mut sm.line), sm.pen_size, sm.color);
+                        sm.p.layers.push(l);
+                        sm.change();
+                    }
+                }
+                _ => {
+                    if resp.dragged() {
+                        sm.p.offset += resp.drag_delta() / k;
+                        sm.change();
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                    }
+                }
+            }
+        }
+        if resp.hovered() && sm.hands.sel.is_none() && !sm.busy() {
+            let d = ui.input(|i| i.smooth_scroll_delta);
+            if d.y != 0.0
+                && let Some(c) = at
+            {
+                // zooms towards the mouse
+                let z = (sm.p.zoom * (d.y * 0.0020).exp()).clamp(0.05, 12.0);
+                let about = c - SIDE / 2.0;
+                sm.p.offset = about - (about - sm.p.offset) * (z / sm.p.zoom);
+                sm.p.zoom = z;
+                sm.change();
+            } else if d.x != 0.0 {
+                sm.p.rotation += d.x * 0.004;
+                sm.change();
+            }
+        }
+
+        // ── picture ──
+        if let Some(t) = &sm.tex {
+            quad(&p, t.id(), SIDE, Xf::shift(SIDE / 2.0).then(sway), 1.0);
+        }
+        let under = sm.shown.as_ref().map(|s| (&*s.1, 1.0));
+        let at_motion = moving.then_some((phase, sm.p.strength));
+        if sm.tab == Tab::Draw && !sm.line.is_empty() {
+            let mut l = Layer::stroke(sm.pen, &sm.line, sm.pen_size, sm.color);
+            l.id = u64::MAX;
+            let all: Vec<Layer> = sm.p.layers.iter().cloned().chain([l]).collect();
+            sm.tiles.paint(&p, &all, sway, false, at_motion, under);
+        } else {
+            sm.tiles.paint(&p, &sm.p.layers, sway, !held, at_motion, under);
+        }
+        if !paints {
+            // the handles may stick out over the edge
+            sm.hands.paint(&ui.painter().with_clip_rect(rect.expand(14.0)), &sm.p.layers, &sm.tiles, view, SIDE);
+        }
+        if sm.tab == Tab::Cut && sm.line.len() > 1 {
+            let pts: Vec<egui::Pos2> = sm.line.iter().map(|q| view.pos(*q)).collect();
+            p.add(egui::Shape::line(pts.clone(), Stroke::new(3.5, Color32::from_black_alpha(160))));
+            p.add(egui::Shape::dashed_line(&pts, Stroke::new(2.0, Color32::WHITE), 6.0, 4.0));
+        }
+        if let Some(h) = resp.hover_pos() {
+            let r = match (sm.tab, sm.cut) {
+                (Tab::Cut, Cut::Erase | Cut::Restore) => sm.brush * k,
+                (Tab::Draw, _) => if sm.rub { 9.0 * k } else { sm.pen_size * k / 2.0 },
+                _ => 0.0,
+            };
+            if r > 0.0 {
+                p.circle_stroke(h, r.max(2.0), Stroke::new(2.6, Color32::from_black_alpha(140)));
+                p.circle_stroke(h, r.max(2.0), Stroke::new(1.3, Color32::WHITE));
+            }
+        }
+        if sm.ai.is_some() || sm.loading.is_some() {
+            // a light passes over the picture while the AI looks at it
+            let t = (ui.input(|i| i.time) as f32 * 0.7).fract();
+            let y = rect.top() - 40.0 + (rect.height() + 80.0) * motion::smoothstep(0.0, 1.0, t);
+            p.rect_filled(rect, 12.0, Color32::from_black_alpha(90));
+            p.add(gradient_shape(ui.ctx(), egui::Rect::from_min_max(egui::pos2(rect.left(), y - 70.0), egui::pos2(rect.right(), y)), CornerRadius::ZERO, Color32::TRANSPARENT, ACCENT().gamma_multiply(0.45)));
+            p.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)], Stroke::new(2.0, ACCENT()));
+            ui.ctx().request_repaint();
+        }
+        if sm.p.sound.is_some() {
+            let c = rect.right_top() + Vec2::new(-24.0, 24.0);
+            let r = ui.interact(egui::Rect::from_center_size(c, Vec2::splat(34.0)), egui::Id::unique("sm_hear"), Sense::click());
+            let on = sm.player.is_some();
+            p.circle_filled(c, 16.0, if on { ACCENT() } else { Color32::from_black_alpha(160) });
+            paint_icon(&p, c, if on { icons::PAUSE } else { icons::SPEAKER_HIGH }, 17.0, Color32::WHITE, true);
+            if r.on_hover_text(if on { "Stop" } else { "Listen" }).clicked() {
+                if on {
+                    sm.player = None;
+                } else {
+                    sm.hear(self.repaint_fn());
+                }
+            }
+        }
+    }
+
+    /// Play button, the film with its two ends to drag, the length.
+    fn sticker_timeline(&mut self, ui: &mut egui::Ui, sm: &mut StickerMaker, side: f32) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            if icon_btn(ui, if sm.play { icons::PAUSE } else { icons::PLAY }, 18.0, "Play or pause (Space)", false).clicked() {
+                sm.play = !sm.play;
+            }
+            let w = side - 34.0 - 78.0;
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::click_and_drag());
+            let p = ui.painter();
+            let total = sm.p.total();
+            if sm.p.film() {
+                let all = sm.p.source_secs().max(0.1);
+                if sm.strip.is_empty() {
+                    let n = (w / 44.0).ceil() as usize;
+                    sm.strip = (0..n)
+                        .map(|i| {
+                            let f = &sm.p.frames[i * sm.p.frames.len() / n].0;
+                            let small = image::imageops::thumbnail(f, (80 * f.width() / f.height().max(1)).max(1), 80);
+                            ctx.load_texture(format!("film{i}"), egui::ColorImage::from_rgba_unmultiplied([small.width() as usize, small.height() as usize], small.as_raw()), TextureOptions::LINEAR)
+                        })
+                        .collect();
+                }
+                p.rect_filled(r, 8.0, Color32::from_gray(40));
+                let cw = r.width() / sm.strip.len() as f32;
+                for (i, t) in sm.strip.iter().enumerate() {
+                    let c = egui::Rect::from_min_size(egui::pos2(r.left() + cw * i as f32, r.top()), Vec2::new(cw + 0.5, r.height()));
+                    p.add(egui::epaint::RectShape::filled(c, if i == 0 || i + 1 == sm.strip.len() { 4.0 } else { 0.0 }, Color32::WHITE).with_texture(t.id(), features::cover_uv(t.size_vec2(), c.size())));
+                }
+                let x = |t: f32| r.left() + t / all * r.width();
+                let (a, b) = sm.p.trim;
+                let id = egui::Id::unique("film_grab");
+                if resp.drag_started()
+                    && let Some(m) = ctx.input(|i| i.pointer.press_origin())
+                {
+                    let which = if (m.x - x(a)).abs() < 12.0 && (m.x - x(a)).abs() <= (m.x - x(b)).abs() { 1u8 } else if (m.x - x(b)).abs() < 12.0 { 2 } else if m.x > x(a) && m.x < x(b) { 3 } else { 0 };
+                    ctx.data_mut(|d| d.insert_temp(id, which));
+                }
+                if resp.dragged() {
+                    let d = resp.drag_delta().x / r.width() * all;
+                    match ctx.data(|d| d.get_temp::<u8>(id)).unwrap_or(0) {
+                        1 => sm.p.trim.0 = (a + d).clamp((b - MAX_SECS * sm.p.speed).max(0.0), b - 0.2),
+                        2 => sm.p.trim.1 = (b + d).clamp(a + 0.2, (a + MAX_SECS * sm.p.speed).min(all)),
+                        3 => {
+                            let d = d.clamp(-a, all - b);
+                            sm.p.trim = (a + d, b + d);
+                        }
+                        _ => {}
+                    }
+                    sm.clock = 0.0;
+                    sm.change();
+                }
+                let (a, b) = sm.p.trim;
+                for part in [egui::Rect::from_min_max(r.min, egui::pos2(x(a), r.bottom())), egui::Rect::from_min_max(egui::pos2(x(b), r.top()), r.max)] {
+                    p.rect_filled(part, 0.0, Color32::from_black_alpha(165));
+                }
+                let kept = egui::Rect::from_min_max(egui::pos2(x(a), r.top()), egui::pos2(x(b), r.bottom()));
+                p.rect_stroke(kept, 7.0, Stroke::new(3.0, ACCENT()), egui::StrokeKind::Inside);
+                for e in [kept.left(), kept.right()] {
+                    p.rect_filled(egui::Rect::from_center_size(egui::pos2(e, r.center().y), Vec2::new(9.0, 24.0)), 4.5, ACCENT());
+                    p.rect_filled(egui::Rect::from_center_size(egui::pos2(e, r.center().y), Vec2::new(1.5, 11.0)), 1.0, Color32::WHITE);
+                }
+                // where it is
+                let part = (b - a).max(0.1);
+                let mut s = sm.clock * sm.p.speed;
+                if sm.p.boomerang && s > part {
+                    s = 2.0 * part - s;
+                }
+                let px = x(a + s.clamp(0.0, part));
+                p.rect_filled(egui::Rect::from_center_size(egui::pos2(px, r.center().y), Vec2::new(2.5, r.height() + 4.0)), 1.0, Color32::WHITE);
+                if resp.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+            } else {
+                let bar = egui::Rect::from_center_size(r.center(), Vec2::new(r.width(), 6.0));
+                p.rect_filled(bar, 3.0, SELECTED());
+                let x = bar.left() + bar.width() * (sm.clock / total.max(0.01));
+                p.rect_filled(egui::Rect::from_min_max(bar.min, egui::pos2(x, bar.bottom())), 3.0, ACCENT());
+            }
+            let long = total > NICE_SECS;
+            let t = ui.label(RichText::new(format!("{total:.1} s")).font(bold(13.5)).color(if long { Color32::from_rgb(0xf0, 0xa0, 0x30) } else { TEXT() }));
+            if long {
+                t.on_hover_text("WhatsApp recommends up to 10 seconds. Longer ones are squeezed harder to stay under its 500 KB, so they look softer and play less smoothly.");
+            }
+        });
+    }
+
+    fn sticker_tab_ui(&mut self, ui: &mut egui::Ui, sm: &mut StickerMaker) {
+        let mut ch = false;
+        let hint = |ui: &mut egui::Ui, t: &str| {
+            ui.label(RichText::new(t).size(12.5).color(MUTED()));
+        };
+        if !sm.has_image() && sm.tab != Tab::Info && sm.tab != Tab::Sound {
+            prop_title(ui, "Start with a picture");
+            hint(ui, "Photos, GIFs and short videos all work. Everything here lights up once there's one on the canvas.");
+            return;
+        }
+        match sm.tab {
+            Tab::Photo => {
+                prop_title(ui, "Picture");
+                let p = &mut sm.p;
+                ch |= ui.add(egui::Slider::new(&mut p.zoom, 0.05..=6.0).logarithmic(true).show_value(false).text("Zoom")).changed();
+                let mut deg = p.rotation.to_degrees();
+                if ui.add(egui::Slider::new(&mut deg, -180.0..=180.0).max_decimals(0).text("Turn °")).changed() {
+                    p.rotation = deg.to_radians();
+                    ch = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if chip(ui, "Mirror", p.flip).clicked() {
+                        p.flip = !p.flip;
+                        p.offset.x = -p.offset.x;
+                        p.rotation = -p.rotation;
+                        ch = true;
+                    }
+                    if chip(ui, "Turn 90°", false).clicked() {
+                        p.rotation = (p.rotation + std::f32::consts::FRAC_PI_2 + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                        ch = true;
+                    }
+                    if chip(ui, "Fit", false).clicked() {
+                        p.fit_to_subject();
+                        ch = true;
+                    }
+                    if chip(ui, "Fill", false).clicked()
+                        && let Some((w, h)) = p.dims()
+                    {
+                        (p.zoom, p.offset, p.rotation) = (S as f32 / w.min(h) as f32, Vec2::ZERO, 0.0);
+                        ch = true;
+                    }
+                });
+                if !sm.p.layers.is_empty() {
+                    prop_title(ui, "On top of it");
+                    let mut act = None;
+                    for l in sm.p.layers.iter().rev() {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                        let on = sm.hands.sel == Some(l.id);
+                        let hov = flow::on(ui.ctx(), resp.id, resp.hovered() || on, 0.12);
+                        let pt = ui.painter();
+                        pt.rect_filled(r, 9.0, SELECTED().gamma_multiply(hov));
+                        let (icon, name) = match &l.kind {
+                            Kind::Text(t) => (icons::TEXT_T, t.text.replace('\n', " ")),
+                            Kind::Picture(_) => (icons::STICKER, "Emoji or sticker".into()),
+                            Kind::Figure { what, .. } => (icons::SQUARE, FIGURES.iter().find(|f| f.0 == *what).map_or("", |f| f.1).to_string()),
+                            Kind::Stroke { .. } => (icons::PEN, "Drawing".into()),
+                        };
+                        paint_icon(pt, r.left_center() + Vec2::new(17.0, 0.0), icon, 16.0, if on { ACCENT() } else { MUTED() }, on);
+                        let g = one_line_font(pt, &name, r.width() - 130.0, FontId::proportional(13.5), TEXT());
+                        pt.galley(egui::pos2(r.left() + 34.0, r.center().y - g.size().y / 2.0), g, TEXT());
+                        let mut x = r.right() - 16.0;
+                        for (n, icon) in [(1, icons::TRASH), (2, icons::CARET_DOWN), (3, icons::ARROW_DOWN)] {
+                            // the arrow stands for "down", turned over for "up"
+                            let b = egui::Rect::from_center_size(egui::pos2(x, r.center().y), Vec2::splat(26.0));
+                            if n < 3 {
+                                paint_icon(ui.painter(), b.center(), icon, 15.0, MUTED().gamma_multiply(hov), false);
+                                if resp.clicked() && resp.interact_pointer_pos().is_some_and(|m| b.contains(m)) {
+                                    act = Some((l.id, n));
+                                }
+                            }
+                            x -= 27.0;
+                        }
+                        if resp.clicked() && act.is_none() {
+                            act = Some((l.id, 0));
+                        }
+                    }
+                    match act {
+                        Some((id, 0)) => sm.hands.sel = Some(id),
+                        Some((id, 1)) => {
+                            sm.p.layers.retain(|l| l.id != id);
+                            ch = true;
+                        }
+                        Some((id, _)) => ch |= raise(&mut sm.p.layers, id, false),
+                        None => {}
+                    }
+                }
+            }
+            Tab::Cut => {
+                prop_title(ui, "Cut out");
+                let idle = !sm.busy();
+                if ui.add_enabled(idle, egui::Button::new(egui::WidgetText::from(labeled(icons::SPARKLE, "Cut out the subject"))).fill(ACCENT())).clicked() {
+                    sm.start_ai(self.repaint_fn());
+                }
+                hint(ui, if sm.p.film() { "Finds the person, animal or thing in every picture of the video. Runs on this PC and takes a moment." } else { "Finds the person, animal or thing by itself. Runs on this PC." });
+                ui.horizontal_wrapped(|ui| {
+                    for (c, name) in [(Cut::Magic, "Magic eraser"), (Cut::Lasso, "Lasso"), (Cut::Erase, "Eraser"), (Cut::Restore, "Restore")] {
+                        if chip(ui, name, sm.cut == c).clicked() {
+                            sm.cut = c;
+                            sm.line.clear();
+                        }
+                    }
+                });
+                match sm.cut {
+                    Cut::Magic => {
+                        hint(ui, "Click a colour to remove it, like a wall or the sky. Not enough gone? Raise the tolerance and click again.");
+                        ui.add(egui::Slider::new(&mut sm.tolerance, 5.0..=120.0).show_value(false).text("Tolerance"));
+                        if ui.add_enabled(idle, egui::Button::new("Remove a plain background")).clicked() {
+                            sm.p.erase_background(sm.tolerance);
+                            ch = true;
+                        }
+                    }
+                    Cut::Lasso => {
+                        ui.horizontal(|ui| {
+                            for (out, name) in [(false, "Keep inside"), (true, "Remove inside")] {
+                                if chip(ui, name, sm.lasso_out == out).clicked() {
+                                    sm.lasso_out = out;
+                                }
+                            }
+                        });
+                        hint(ui, "Draw around a part of the picture.");
+                    }
+                    Cut::Erase | Cut::Restore => {
+                        ui.add(egui::Slider::new(&mut sm.brush, 4.0..=100.0).show_value(false).text("Brush size"));
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Fit to canvas").clicked() {
+                        sm.p.fit_to_subject();
+                        ch = true;
+                    }
+                    if ui.button("Bring it all back").clicked() {
+                        sm.p.all_back();
+                        ch = true;
+                    }
+                });
+            }
+            Tab::Text => {
+                prop_title(ui, "Text");
+                let write = std::mem::take(&mut sm.write);
+                let sel = sm.hands.sel;
+                let mut has = false;
+                if let Some(Kind::Text(t)) = sm.p.layers.iter_mut().find(|l| Some(l.id) == sel).map(|l| &mut l.kind) {
+                    ch |= text_controls(ui, t, write);
+                    has = true;
+                } else {
+                    hint(ui, "Click a text on the sticker to change it.");
+                }
+                if ui.button(labeled(icons::PLUS, if has { "Another text" } else { "Add text" })).clicked() {
+                    sm.put_text();
+                }
+            }
+            Tab::Decor => {
+                prop_title(ui, "Emoji and stickers");
+                let h = if sm.hands.sel.is_some() { 230.0 } else { 380.0 };
+                let mut q = std::mem::take(&mut sm.query);
+                if let Some(kind) = self.decor_picker(ui, &mut q, h) {
+                    let n = sm.p.layers.len() as f32;
+                    sm.put(kind, Vec2::new(390.0 - (n * 26.0) % 220.0, 130.0 + (n * 26.0) % 220.0), 1.3);
+                }
+                sm.query = q;
+                if ui.button(labeled(icons::IMAGE, "A picture from this PC")).clicked()
+                    && let Some(f) = rfd::FileDialog::new().add_filter("Pictures", &["png", "jpg", "jpeg", "webp", "gif", "bmp"]).pick_file()
+                {
+                    match std::fs::read(&f).ok().and_then(|b| media::load_picture(&b)) {
+                        Some(i) => {
+                            let i = image::DynamicImage::ImageRgba8(i);
+                            let i = if i.width().max(i.height()) > 1024 { i.thumbnail(1024, 1024) } else { i };
+                            sm.put(Kind::Picture(Arc::new(i.into_rgba8())), SIDE / 2.0, 2.2);
+                        }
+                        None => sm.status = "Can't read that picture".into(),
+                    }
+                }
+            }
+            Tab::Draw => {
+                prop_title(ui, "Draw");
+                ui.horizontal_wrapped(|ui| {
+                    for (p, name) in [(Pen::Pen, "Pen"), (Pen::Marker, "Highlighter"), (Pen::Neon, "Neon"), (Pen::Blur, "Blur"), (Pen::Pixel, "Pixelate")] {
+                        if chip(ui, name, !sm.rub && sm.pen == p).clicked() {
+                            (sm.pen, sm.rub) = (p, false);
+                            if matches!(p, Pen::Blur | Pen::Pixel) {
+                                sm.pen_size = sm.pen_size.max(30.0);
+                            }
+                        }
+                    }
+                    if chip(ui, "Eraser", sm.rub).clicked() {
+                        sm.rub = true;
+                    }
+                });
+                if sm.rub {
+                    hint(ui, "Touch a line to remove it.");
+                } else {
+                    ui.add(egui::Slider::new(&mut sm.pen_size, 2.0..=80.0).show_value(false).text("Size"));
+                    if !matches!(sm.pen, Pen::Blur | Pen::Pixel) {
+                        ui.horizontal_wrapped(|ui| colors(ui, &mut sm.color));
+                    }
+                }
+            }
+            Tab::Figure => {
+                prop_title(ui, "Shapes");
+                let mut new = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (f, name) in FIGURES {
+                        if chip(ui, name, false).clicked() {
+                            new = Some(f);
+                        }
+                    }
+                });
+                if let Some(what) = new {
+                    let thin = matches!(what, Figure::Arrow | Figure::Line);
+                    let size = if what == Figure::Bubble { Vec2::new(150.0, 110.0) } else if thin { Vec2::new(150.0, 20.0) } else { Vec2::splat(120.0) };
+                    let color = if what == Figure::Bubble { [255; 3] } else { sm.color };
+                    sm.put(Kind::Figure { what, size, color, line: if thin { 9.0 } else if sm.filled { 0.0 } else { 7.0 } }, Vec2::new(256.0, 150.0), 1.3);
+                }
+                let sel = sm.hands.sel;
+                if ui.horizontal_wrapped(|ui| colors(ui, &mut sm.color)).inner {
+                    for l in sm.p.layers.iter_mut().filter(|l| Some(l.id) == sel) {
+                        if let Kind::Figure { color, .. } = &mut l.kind {
+                            *color = sm.color;
+                            ch = true;
+                        }
+                    }
+                }
+                let refill = switch(ui, &mut sm.filled, "Filled");
+                if let Some(Kind::Figure { line, size, what, .. }) = sm.p.layers.iter_mut().find(|l| Some(l.id) == sel).map(|l| &mut l.kind) {
+                    let thin = matches!(what, Figure::Arrow | Figure::Line);
+                    if refill && !thin {
+                        *line = if sm.filled { 0.0 } else { 7.0 };
+                        ch = true;
+                    }
+                    if *line > 0.0 {
+                        ch |= ui.add(egui::Slider::new(line, 2.0..=30.0).show_value(false).text("Thickness")).changed();
+                    }
+                    ch |= ui.add(egui::Slider::new(&mut size.x, 30.0..=400.0).show_value(false).text("Width")).changed();
+                    if !thin {
+                        ch |= ui.add(egui::Slider::new(&mut size.y, 30.0..=400.0).show_value(false).text("Height")).changed();
+                    }
+                }
+            }
+            Tab::Look => {
+                prop_title(ui, "Shape");
+                let p = &mut sm.p;
+                ui.horizontal_wrapped(|ui| {
+                    for (s, l) in [(Shape::Free, "Cut-out"), (Shape::Square, "Square"), (Shape::Rounded, "Rounded"), (Shape::Circle, "Circle"), (Shape::Heart, "Heart"), (Shape::Star, "Star")] {
+                        if chip(ui, l, p.shape == s).clicked() {
+                            p.shape = s;
+                            ch = true;
+                        }
+                    }
+                });
+                prop_title(ui, "Outline and shadow");
+                ch |= ui.add(egui::Slider::new(&mut p.outline, 0.0..=28.0).show_value(false).text("Outline")).changed();
+                ui.horizontal_wrapped(|ui| ch |= colors(ui, &mut p.outline_color));
+                ch |= switch(ui, &mut p.shadow, "Shadow");
+                let mut back = p.back.is_some();
+                if switch(ui, &mut back, "Colour behind the picture") {
+                    p.back = back.then_some([255, 204, 0]);
+                    if back && p.shape == Shape::Free {
+                        p.shape = Shape::Rounded;
+                    }
+                    ch = true;
+                }
+                if let Some(b) = &mut p.back {
+                    ui.horizontal_wrapped(|ui| ch |= colors(ui, b));
+                }
+                prop_title(ui, "Filter");
+                ui.horizontal_wrapped(|ui| {
+                    for (n, (name, _)) in FILTERS.iter().enumerate() {
+                        if chip(ui, name, p.tone.filter == n as u8).clicked() {
+                            p.tone.filter = n as u8;
+                            ch = true;
+                        }
+                    }
+                });
+                for (name, v) in [("Brightness", &mut p.tone.light), ("Contrast", &mut p.tone.contrast), ("Colour", &mut p.tone.color), ("Warmth", &mut p.tone.warmth)] {
+                    let r = ui.add(egui::Slider::new(v, -1.0..=1.0).show_value(false).text(name));
+                    if r.double_clicked() {
+                        *v = 0.0;
+                    }
+                    ch |= r.changed() || r.double_clicked();
+                }
+            }
+            Tab::Move => {
+                if sm.p.film() {
+                    prop_title(ui, "Video");
+                    hint(ui, "Drag the ends of the film under the picture to choose the part you want.");
+                    ui.horizontal_wrapped(|ui| {
+                        for v in [0.5, 1.0, 1.5, 2.0] {
+                            if chip(ui, &format!("{v}×"), sm.p.speed == v).clicked() {
+                                sm.p.speed = v;
+                                ch = true;
+                            }
+                        }
+                        if chip(ui, "Boomerang", sm.p.boomerang).clicked() {
+                            sm.p.boomerang = !sm.p.boomerang;
+                            ch = true;
+                        }
+                    });
+                }
+                let sel = sm.hands.sel;
+                let layer = sm.p.layers.iter_mut().find(|l| Some(l.id) == sel);
+                prop_title(ui, if layer.is_some() { "Motion of the selected part" } else { "Motion of the whole sticker" });
+                let target = match layer {
+                    Some(l) => &mut l.motion,
+                    None => &mut sm.p.motion,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    for (m, name) in MOTIONS {
+                        if chip(ui, name, *target == m).clicked() {
+                            *target = m;
+                            sm.play = true;
+                            ch = true;
+                        }
+                    }
+                });
+                if sel.is_some() {
+                    if ui.button(labeled(icons::PLAY, "Watch it")).clicked() {
+                        sm.hands.sel = None;
+                        sm.play = true;
+                    }
+                } else {
+                    hint(ui, "Click a text or emoji on the sticker to move just that.");
+                }
+                if sm.p.moves() {
+                    ch |= ui.add(egui::Slider::new(&mut sm.p.strength, 0.2..=1.6).show_value(false).text("Strength")).changed();
+                    let mut pace = 1.0 / sm.p.period;
+                    if ui.add(egui::Slider::new(&mut pace, 0.25..=2.5).show_value(false).text("Speed")).changed() {
+                        sm.p.period = 1.0 / pace;
+                        ch = true;
+                    }
+                }
+            }
+            Tab::Sound => {
+                prop_title(ui, "Sound");
+                hint(ui, "People tap the sticker to hear it. Up to 30 seconds. WhatsApp is still handing this out, so on older apps the sticker may not show up.");
+                if let Some(rec) = &sm.record {
+                    let t = rec.elapsed().as_secs_f32();
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(284.0, 54.0), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(r, 12.0, SELECTED());
+                    let lv = rec.levels.lock();
+                    let n = 46;
+                    for (i, v) in lv.iter().rev().take(n).enumerate() {
+                        let x = r.right() - 10.0 - i as f32 * 5.9;
+                        p.rect_filled(egui::Rect::from_center_size(egui::pos2(x, r.center().y), Vec2::new(3.2, 4.0 + v * 38.0)), 1.6, Color32::from_rgb(0xe5, 0x39, 0x35));
+                    }
+                    drop(lv);
+                    if ui.button(labeled(icons::SQUARE, &format!("Stop · {t:.1} s"))).clicked() || t >= MAX_SOUND {
+                        let pcm = sm.record.take().map(|r| r.samples()).unwrap_or_default();
+                        if pcm.len() > 4_000 {
+                            sm.p.sound = Some(Sound::new(pcm, "Your voice".into()));
+                            sm.change();
+                        }
+                    }
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(labeled(icons::MICROPHONE, "Record your voice")).clicked() {
+                            sm.player = None;
+                            match voice::Recorder::start(self.repaint_fn()) {
+                                Ok(r) => sm.record = Some(r),
+                                Err(e) => sm.status = format!("Microphone: {e:#}"),
+                            }
+                        }
+                        if ui.button(labeled(icons::MUSIC_NOTES, "From a file")).on_hover_text("Music, or the sound of a video").clicked()
+                            && let Some(f) = rfd::FileDialog::new().add_filter("Sounds and videos", &["mp3", "m4a", "aac", "ogg", "opus", "wav", "flac", "mp4", "mov"]).pick_file()
+                        {
+                            // voice messages are Opus, which the general reader doesn't know
+                            let opus = std::fs::read(&f).ok().and_then(|b| voice::decode_ogg(&b).ok());
+                            match opus.map(Ok).unwrap_or_else(|| crate::sound::decode_file(&f, 600.0)) {
+                                Ok(pcm) => {
+                                    sm.p.sound = Some(Sound::new(pcm, f.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()));
+                                    sm.change();
+                                }
+                                Err(e) => sm.status = format!("Can't read that sound: {e:#}"),
+                            }
+                        }
+                    });
+                }
+                let (mut hear, mut drop_it) = (false, false);
+                let playing = sm.player.as_ref().map(|p| p.position().as_secs_f32());
+                if let Some(s) = &mut sm.p.sound {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("{} · {:.1} s", s.name, s.len)).font(bold(13.5)).color(TEXT()));
+                    // the wave, with the part that's used
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(284.0, 58.0), Sense::click_and_drag());
+                    let p = ui.painter();
+                    p.rect_filled(r, 12.0, SELECTED());
+                    let inner = r.shrink2(Vec2::new(8.0, 6.0));
+                    let all = s.secs().max(0.1);
+                    let n = 60;
+                    let id = egui::Id::unique(("sound_wave", Arc::as_ptr(&s.pcm) as usize));
+                    let wave = ui.ctx().data(|d| d.get_temp::<Arc<Vec<f32>>>(id)).unwrap_or_else(|| {
+                        let w = Arc::new(voice::wave(&s.pcm, n));
+                        ui.ctx().data_mut(|d| d.insert_temp(id, w.clone()));
+                        w
+                    });
+                    let x = |t: f32| inner.left() + t / all * inner.width();
+                    for (i, v) in wave.iter().enumerate() {
+                        let t = (i as f32 + 0.5) / n as f32 * all;
+                        let on = t >= s.start && t <= s.start + s.len;
+                        let past = playing.is_some_and(|p| on && t < s.start + p);
+                        p.rect_filled(egui::Rect::from_center_size(egui::pos2(x(t), r.center().y), Vec2::new(3.0, 3.0 + v * 40.0)), 1.5, if past { TEXT() } else if on { ACCENT() } else { MUTED().gamma_multiply(0.4) });
+                    }
+                    let grab = egui::Id::unique("sound_grab");
+                    if resp.drag_started()
+                        && let Some(m) = ui.input(|i| i.pointer.press_origin())
+                    {
+                        let (a, b) = (x(s.start), x(s.start + s.len));
+                        let w = if (m.x - a).abs() < 11.0 && (m.x - a).abs() <= (m.x - b).abs() { 1u8 } else if (m.x - b).abs() < 11.0 { 2 } else { 3 };
+                        ui.ctx().data_mut(|d| d.insert_temp(grab, w));
+                    }
+                    if resp.dragged() {
+                        let d = resp.drag_delta().x / inner.width() * all;
+                        let end = s.start + s.len;
+                        match ui.ctx().data(|d| d.get_temp::<u8>(grab)).unwrap_or(0) {
+                            1 => {
+                                s.start = (s.start + d).clamp((end - MAX_SOUND).max(0.0), end - 0.3);
+                                s.len = end - s.start;
+                            }
+                            2 => s.len = (s.len + d).clamp(0.3, MAX_SOUND.min(all - s.start)),
+                            _ => s.start = (s.start + d).clamp(0.0, all - s.len),
+                        }
+                        ch = true;
+                    }
+                    let kept = egui::Rect::from_min_max(egui::pos2(x(s.start), r.top() + 2.0), egui::pos2(x(s.start + s.len), r.bottom() - 2.0)).expand2(Vec2::new(4.0, 0.0));
+                    p.rect_stroke(kept, 9.0, Stroke::new(2.0, ACCENT()), egui::StrokeKind::Inside);
+                    ch |= ui.add(egui::Slider::new(&mut s.volume, 0.1..=2.0).show_value(false).text("Volume")).changed();
+                    ui.horizontal(|ui| {
+                        hear = ui.button(labeled(if playing.is_some() { icons::PAUSE } else { icons::PLAY }, if playing.is_some() { "Stop" } else { "Listen" })).clicked();
+                        drop_it = ui.button(labeled(icons::TRASH, "Remove")).clicked();
+                    });
+                }
+                if hear {
+                    if sm.player.take().is_none() {
+                        sm.hear(self.repaint_fn());
+                    }
+                }
+                if drop_it {
+                    sm.p.sound = None;
+                    sm.player = None;
+                    ch = true;
+                }
+            }
+            Tab::Info => {
+                prop_title(ui, "Pack");
+                hint(ui, "Shown on phones when someone taps your sticker.");
+                if let Some((pack, author)) = &mut sm.pack {
+                    for (key, v, name) in [("sticker_pack", pack, "Pack name"), ("sticker_author", author, "Made by")] {
+                        ui.label(RichText::new(name).size(12.5).color(MUTED()));
+                        if ui.add(egui::TextEdit::singleline(v).desired_width(280.0).char_limit(64)).changed() {
+                            let _ = db::kv_set(&self.db, key, v);
+                        }
+                    }
+                }
+                prop_title(ui, "Goes with");
+                hint(ui, "Up to three emoji. Phones suggest the sticker when you type one of them.");
+                ui.add(egui::TextEdit::singleline(&mut sm.tags).desired_width(280.0).hint_text("Paste or type emoji (Win + .)"));
+                let ctx = ui.ctx().clone();
+                let tags: Vec<String> = sm.tags.graphemes(true).filter(|g| emojis::get(g).is_some()).take(3).map(String::from).collect();
+                ui.horizontal(|ui| {
+                    for e in tags {
+                        if let Some(t) = self.emoji_tex(&ctx, &e) {
+                            ui.add(egui::Image::new(&t).fit_to_exact_size(Vec2::splat(30.0)));
+                        }
+                    }
+                });
+            }
+        }
+        // what every part can do
+        if let Some(id) = sm.hands.sel
+            && !matches!(sm.tab, Tab::Cut | Tab::Draw | Tab::Sound | Tab::Info | Tab::Look | Tab::Move)
+            && let Some(l) = sm.p.layers.iter_mut().find(|l| l.id == id)
+        {
+            prop_title(ui, "Selected");
+            ch |= ui.add(egui::Slider::new(&mut l.opacity, 0.1..=1.0).show_value(false).text("Opacity")).changed();
+            ch |= ui.add(egui::Slider::new(&mut l.outline, 0.0..=22.0).show_value(false).text("Outline")).changed();
+            if l.outline > 0.5 {
+                ui.horizontal_wrapped(|ui| ch |= colors(ui, &mut l.outline_color));
+            }
+            ch |= switch(ui, &mut l.shadow, "Shadow");
+            let mut act = 0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (n, icon, tip) in [(1, icons::FLIP_HORIZONTAL, "Mirror"), (2, icons::CARET_DOWN, "Further back (Ctrl+Down)"), (3, icons::STACK, "Further front (Ctrl+Up)"), (4, icons::COPY, "Copy (Ctrl+D)"), (5, icons::TRASH, "Delete (Del)")] {
+                    if icon_btn(ui, icon, 18.0, tip, false).clicked() {
+                        act = n;
+                    }
+                }
+            });
+            match act {
+                1 => l.flip = !l.flip,
+                2 | 3 => {
+                    raise(&mut sm.p.layers, id, act == 3);
+                }
+                4 => sm.hands.copy(&mut sm.p.layers, id, 24.0),
+                5 => sm.p.layers.retain(|l| l.id != id),
+                _ => {}
+            }
+            ch |= act > 0;
+        }
+        if ch {
+            sm.change();
+        }
+    }
+
+    // ───────────── hearing stickers in a chat ─────────────
+
+    /// The speaker on a sticker that has a sound: tap to hear it, tap again to stop.
+    pub(super) fn sticker_speaker(&mut self, ui: &mut egui::Ui, r: egui::Rect, chat: &str, id: &str, label: &str) -> bool {
+        let playing = self.player.as_ref().is_some_and(|p| p.id == id && !p.finished());
+        let wait = self.sound_wait.as_deref() == Some(id);
+        let b = egui::Rect::from_min_size(r.left_top() + Vec2::new(4.0, 4.0), Vec2::new(if label.is_empty() { 30.0 } else { 62.0 }, 28.0));
+        let resp = ui.interact(b, egui::Id::unique(("speaker", id)), Sense::click());
+        let hov = flow::on(ui.ctx(), resp.id, resp.hovered(), 0.12);
+        let press = flow::press(ui.ctx(), resp.id, resp.is_pointer_button_down_on());
+        let b = egui::Rect::from_center_size(b.center(), b.size() * (1.0 + 0.05 * hov - 0.10 * press));
+        let p = ui.painter();
+        p.rect_filled(b, 14.0, if playing { ACCENT() } else { Color32::from_black_alpha(150) });
+        let c = b.left_center() + Vec2::new(15.0, 0.0);
+        if playing {
+            // three little bars that dance to it
+            let t = ui.input(|i| i.time) as f32;
+            for i in 0..3 {
+                let h = 5.0 + 5.0 * (t * (9.0 + i as f32 * 2.3) + i as f32).sin().abs();
+                p.rect_filled(egui::Rect::from_center_size(c + Vec2::new((i as f32 - 1.0) * 5.0, 0.0), Vec2::new(3.0, h)), 1.5, Color32::WHITE);
+            }
+            ui.ctx().request_repaint();
+        } else if wait {
+            egui::Spinner::new().size(14.0).color(Color32::WHITE).paint_at(ui, egui::Rect::from_center_size(c, Vec2::splat(14.0)));
+        } else {
+            paint_icon(p, c, icons::SPEAKER_HIGH, 15.0, Color32::WHITE, true);
+        }
+        if !label.is_empty() {
+            ui.painter().text(b.left_center() + Vec2::new(28.0, 0.0), Align2::LEFT_CENTER, label, bold(11.5), Color32::WHITE);
+        }
+        let hit = resp.clicked();
+        if resp.on_hover_text(if playing { "Stop" } else { "Play the sound" }).clicked() {
+            if playing {
+                self.player = None;
+            } else {
+                self.sound_wait = Some(id.to_string());
+                let _ = self.cmd.send(Cmd::StickerSound { chat: chat.to_string(), id: id.to_string() });
+            }
+        }
+        hit
+    }
+
+    pub(super) fn sticker_sound_ready(&mut self, id: String, path: Option<PathBuf>) {
+        if self.sound_wait.as_deref() != Some(id.as_str()) {
+            return;
+        }
+        self.sound_wait = None;
+        let pcm = path.and_then(|p| std::fs::read(&p).ok().and_then(|b| voice::decode_ogg(&b).ok()).or_else(|| crate::sound::decode_file(&p, MAX_SOUND).ok()));
+        match pcm {
+            Some(pcm) => match voice::Player::start(id, pcm, self.repaint_fn()) {
+                Ok(p) => self.player = Some(p),
+                Err(e) => self.toast(format!("Playback: {e:#}")),
+            },
+            None => self.toast("The sound of this sticker isn't available any more".into()),
         }
     }
 }
@@ -1311,91 +2109,144 @@ fn prop_title(ui: &mut egui::Ui, t: &str) {
     ui.label(RichText::new(t).font(bold(13.5)).color(ACCENT()));
 }
 
-fn palette(ui: &mut egui::Ui, cur: [u8; 3]) -> Option<[u8; 3]> {
-    let mut out = None;
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-        for c in PALETTE {
-            let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-            let col = Color32::from_rgb(c[0], c[1], c[2]);
-            ui.painter().circle_filled(r.center(), 10.0, col);
-            ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.0, Color32::from_gray(120)));
-            if c == cur {
-                ui.painter().circle_stroke(r.center(), 12.5, Stroke::new(2.0, ACCENT()));
-            }
-            if resp.clicked() {
-                out = Some(c);
-            }
-        }
-    });
-    out
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn test_image() -> RgbaImage {
         // red circle on a white background with a slight vertical gradient (like a photo)
-        let mut img = RgbaImage::new(300, 200);
-        for y in 0..200 {
-            for x in 0..300 {
-                let g = 255 - (y / 8) as u8;
-                let p = if (x as f32 - 150.0).powi(2) + (y as f32 - 100.0).powi(2) < 60.0f32.powi(2) { [220, 30, 30, 255] } else { [g, g, g, 255] };
-                img.put_pixel(x, y, Rgba(p));
-            }
-        }
-        img
+        RgbaImage::from_fn(300, 200, |x, y| {
+            let g = 255 - (y / 8) as u8;
+            if (x as f32 - 150.0).powi(2) + (y as f32 - 100.0).powi(2) < 60.0f32.powi(2) { Rgba([220, 30, 30, 255]) } else { Rgba([g, g, g, 255]) }
+        })
+    }
+
+    fn maker() -> StickerMaker {
+        let mut sm = StickerMaker::new();
+        sm.load(image::DynamicImage::ImageRgba8(test_image()));
+        sm
+    }
+
+    /// Ten seconds of a moving, noisy picture: hard to pack.
+    fn film(secs: u32) -> Vec<(RgbaImage, u32)> {
+        (0..secs * 12)
+            .map(|k| {
+                let img = RgbaImage::from_fn(270, 480, |x, y| {
+                    let n = (x.wrapping_mul(2654435761) ^ y.wrapping_mul(1597334677) ^ k.wrapping_mul(3812015801)) >> 13;
+                    let v = ((x + k * 7) % 256) as u8;
+                    Rgba([v.wrapping_add((n % 40) as u8), ((y + k * 3) % 256) as u8, 128, 255])
+                });
+                (img, 83)
+            })
+            .collect()
     }
 
     #[test]
     fn make_sticker_end_to_end() {
-        let mut sm = StickerMaker::new();
-        sm.load(image::DynamicImage::ImageRgba8(test_image()));
-        sm.auto_remove_bg();
-        sm.texts.push(TextItem { text: "LiteWA".into(), pos: Vec2::new(256.0, 60.0), size: 72.0, color: [255, 255, 255], bounds: egui::Rect::NOTHING });
-        sm.stamps.push(Stamp { emoji: "🔥".into(), pos: Vec2::new(400.0, 400.0), size: 100.0 });
+        let mut sm = maker();
+        sm.p.erase_background(32.0);
+        sm.put_text();
+        sm.put(Kind::Picture(Arc::new(RgbaImage::from_pixel(40, 40, Rgba([0, 200, 0, 255])))), Vec2::new(400.0, 400.0), 1.0);
         let t = Instant::now();
-        sm.compose(None);
-        eprintln!("compose took {:?}", t.elapsed());
-        let t = Instant::now();
-        sm.compose(None);
-        eprintln!("compose again took {:?}", t.elapsed());
-        let out = sm.out.as_ref().unwrap();
+        let base = sm.p.base(0);
+        eprintln!("base took {:?}", t.elapsed());
+        let out = sm.p.render(0.0, &base);
         assert_eq!(out.get_pixel(5, 500).0[3], 0);
         let c = out.get_pixel(256, 256).0;
         assert!(c[0] > 180 && c[1] < 80 && c[3] == 255, "{c:?}");
-        assert!(sm.texts[0].bounds.is_positive());
-        let dir = std::env::temp_dir().join("litewa-sticker-test");
-        let path = sm.export(&dir).unwrap();
-        let bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.len() <= 100 * 1024, "{} bytes", bytes.len());
-        assert_eq!(&bytes[8..12], b"WEBP");
-        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(out.get_pixel(400, 400).0, [0, 200, 0, 255]);
+        let b = sm.p.encode(&AtomicU32::new(0)).unwrap();
+        assert!(b.len() <= STILL_BYTES);
+        assert!(!b.windows(4).any(|w| w == b"ANMF"));
     }
 
     #[test]
     fn magic_eraser_follows_gradient() {
-        let mut sm = StickerMaker::new();
-        sm.load(image::DynamicImage::ImageRgba8(test_image()));
-        let n = sm.magic_erase(2, 2);
-        // whole gradient background goes, the red circle stays
-        let w = 300;
-        assert!(n > 300 * 200 - 12000, "only {n}");
-        assert_eq!(sm.mask[100 * w + 150], 255);
-        assert_eq!(sm.mask[199 * w + 299], 0);
+        let mut sm = maker();
+        sm.p.magic_erase(3, 3, 32.0);
+        assert_eq!(sm.p.mask[195 * 300 + 290], 0, "the far corner is background too");
+        assert_eq!(sm.p.mask[100 * 300 + 150], 255, "the circle stays");
     }
 
     #[test]
-    fn lasso_keeps_inside() {
+    fn lasso_keeps_inside_or_removes_it() {
+        let square = [Vec2::new(200.0, 200.0), Vec2::new(312.0, 200.0), Vec2::new(312.0, 312.0), Vec2::new(200.0, 312.0)];
+        for keep in [true, false] {
+            let mut sm = maker();
+            sm.p.lasso(&square, keep);
+            assert_eq!(sm.p.mask[100 * 300 + 150] > 0, keep);
+            assert_eq!(sm.p.mask[5 * 300 + 5] > 0, !keep);
+        }
+    }
+
+    #[test]
+    fn erased_parts_come_back() {
+        let mut sm = maker();
+        let c = Vec2::splat(256.0);
+        sm.p.brush(c, c, 30.0, false);
+        assert_eq!(sm.p.mask[100 * 300 + 150], 0);
+        sm.p.brush(c, c, 40.0, true);
+        assert_eq!(sm.p.mask[100 * 300 + 150], 255);
+    }
+
+    #[test]
+    fn a_still_picture_can_move() {
+        let mut sm = maker();
+        sm.p.erase_background(32.0);
+        for (m, name) in MOTIONS.into_iter().skip(1) {
+            sm.p.motion = m;
+            let b = sm.p.encode(&AtomicU32::new(0)).unwrap();
+            assert!(b.len() <= MOVING_BYTES && b.windows(4).any(|w| w == b"ANMF"), "{name}");
+            // nothing touches the edge of the sticker
+            let base = sm.p.base(0);
+            for k in 0..12 {
+                let img = sm.p.render(k as f32 / 12.0 * sm.p.total(), &base);
+                assert!((0..S).all(|i| img.get_pixel(i, 0).0[3] < 40 && img.get_pixel(i, S - 1).0[3] < 40), "{name} is cut off");
+            }
+        }
+    }
+
+    #[test]
+    fn long_videos_fit() {
+        for secs in [6, 30] {
+            let mut sm = StickerMaker::new();
+            sm.set_frames(film(secs), None, String::new());
+            assert!(sm.p.total() <= NICE_SECS + 0.01);
+            sm.p.trim.1 = sm.p.source_secs();
+            let t = Instant::now();
+            let b = sm.p.encode(&AtomicU32::new(0)).unwrap();
+            let f = anim_sticker::decode(&b, S, 60.0).unwrap();
+            let long = f.iter().map(|f| f.1).sum::<u32>() as f32 / 1000.0;
+            eprintln!("{secs} s: {} KB, {} pictures, {long:.1} s long, took {:?}", b.len() / 1024, f.len(), t.elapsed());
+            assert!(b.len() <= MOVING_BYTES);
+            assert!((long - sm.p.total()).abs() < 1.0, "{long}");
+        }
+    }
+
+    #[test]
+    fn boomerang_goes_there_and_back() {
         let mut sm = StickerMaker::new();
-        sm.load(image::DynamicImage::ImageRgba8(test_image()));
-        // canvas square around the middle
-        sm.lasso = vec![egui::pos2(200.0, 200.0), egui::pos2(312.0, 200.0), egui::pos2(312.0, 312.0), egui::pos2(200.0, 312.0)];
-        sm.apply_lasso();
-        let w = 300;
-        assert!(sm.mask[100 * w + 150] > 0);
-        assert_eq!(sm.mask[5 * w + 5], 0);
+        sm.set_frames(film(2), None, String::new());
+        sm.p.boomerang = true;
+        let t = sm.p.total();
+        assert!((t - 4.0).abs() < 0.1);
+        assert_eq!(sm.p.frame_at(0.0), 0);
+        assert!(sm.p.frame_at(t / 2.0) >= 22);
+        assert!(sm.p.frame_at(t - 0.05) <= 1);
+    }
+
+    #[test]
+    fn the_sound_is_cut_and_packed() {
+        let pcm: Vec<i16> = (0..16_000 * 40).map(|i| ((i as f32 * 0.17).sin() * 9_000.0) as i16).collect();
+        let mut s = Sound::new(pcm, "x".into());
+        assert_eq!(s.len, MAX_SOUND);
+        s.start = 5.0;
+        let note = voice::encode_sound(&s.cut()).unwrap();
+        assert!(note.ogg.len() < 1_000_000 && note.seconds == 30, "{} bytes, {} s", note.ogg.len(), note.seconds);
+        let back = voice::decode_ogg(&note.ogg).unwrap();
+        assert!((back.len() as f32 / 16_000.0 - 30.0).abs() < 0.1);
     }
 
     #[test]

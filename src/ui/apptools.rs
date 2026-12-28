@@ -716,7 +716,7 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let exts = ["mp3", "wav", "ogg", "flac", "m4a", "opus"];
-            if ui.button(format!("{}  {}", icons::FOLDER_OPEN, if custom.is_some() { "Replace your sound…" } else { "Use your own sound…" })).clicked()
+            if ui.button(labeled(icons::FOLDER_OPEN, if custom.is_some() { "Replace your sound…" } else { "Use your own sound…" })).clicked()
                 && let Some(f) = rfd::FileDialog::new().add_filter("Audio", &exts).pick_file()
             {
                 let dir = crate::DATA_DIR.get().cloned().unwrap_or_default().join("sounds");
@@ -731,7 +731,7 @@ impl App {
                     Err(e) => self.toast(format!("Couldn't use that file: {e}")),
                 }
             }
-            if custom.is_some() && ui.button(format!("{}  Remove yours", icons::TRASH)).clicked() {
+            if custom.is_some() && ui.button(labeled(icons::TRASH, "Remove yours")).clicked() {
                 let _ = db::kv_set(&self.db, file_key, "");
                 let _ = sound::set_custom(ring, None);
                 if cur == sound::CUSTOM {

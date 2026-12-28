@@ -52,6 +52,7 @@ pub(crate) fn unwrap_message(msg: &wa::Message) -> &wa::Message {
         question_reply_message,
         spoiler_message,
         lottie_sticker_message,
+        audio_sticker_message,
         limit_sharing_message,
         newsletter_admin_profile_message,
         newsletter_admin_profile_message_v2,

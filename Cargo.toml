@@ -1,6 +1,6 @@
 [package]
 name = "litewa"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2024"
 description = "Lightweight native WhatsApp desktop client (egui + whatsapp-rust)"
 license = "MIT"
@@ -122,6 +122,8 @@ opt-level = 3
 whatsapp-rust = { path = "vendor/whatsapp-rust" }
 # wacore 0.7.0 + one LiteWA hook: favourite stickers inside a too-old app-state snapshot
 wacore = { path = "vendor/wacore" }
+# waproto 0.7.0 + the two fields of stickers with sound
+waproto = { path = "vendor/waproto" }
 
 [dev-dependencies]
 anthropic = { version = "0.5", default-features = false, features = ["rustls", "test-util"] }

@@ -1,4 +1,17 @@
-# LiteWA 0.10.1
+# LiteWA 0.11.0
+
+- **Photos go through the message box, like on WhatsApp Web.** Pick, paste or drop them and they fill the chat, with your message box as the caption, small pictures to switch between and reorder, HD and view once. Photos and videos can answer a message now.
+- **Edit photos before sending:** crop, rotate, straighten and mirror; pens, highlighter and neon; blur or pixelate anything private; arrows and shapes; text in nine fonts; emoji and stickers; filters and light. With undo, and the arrow keys to nudge things.
+- **A new sticker maker.** Start from a photo, GIF or video. The subject can be cut out by itself, in videos too. Text, emoji, drawings, shapes, coloured outlines, shadows, filters, heart and star shapes, pack name and emoji.
+- **Stickers that move:** trim a video, change its speed or loop it back and forth, or give a still sticker (or just its text) a shake, bounce, spin and more. Up to 30 seconds; long ones are squeezed harder to fit WhatsApp's 500 KB.
+- **Stickers with sound:** record your voice or use any sound or video, and tap a sticker in a chat to hear it. This is WhatsApp's own new format, which it is still rolling out, so people on older versions may not see these stickers.
+- **Your own emoji work on photos and stickers**, with a switch in Settings.
+- **New sending animations.** What you type lifts out of the message box and becomes the bubble, photos and stickers fly from where they are into the chat, and the other seven are rebuilt.
+- The attach menu no longer covers its button.
+- Camera photos (JPEG) are sent without hidden data such as where they were taken. Videos show a preview before they're downloaded.
+- Fixed wrong icons on some buttons and hard-to-see switches in light themes.
+
+New in 0.10.1:
 
 - **You can hear the other side again.** On a weak connection WhatsApp phones switch to a low-bandwidth voice mode, and with a camera on they send their voice inside the video. LiteWA dropped both, so the call was connected but silent. Phones that send plain Opus are heard now too.
 - **The call bar grows into the camera view** and shrinks back into it, drops in when a call starts, and slips away when it ends.

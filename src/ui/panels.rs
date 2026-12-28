@@ -708,9 +708,9 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for (i, (name, _)) in fx::SEND_ANIMS.iter().enumerate() {
-                            if chip(ui, name, self.send_anim as usize == i).on_hover_text(fx::SEND_ANIMS[i].1).clicked() {
-                                self.send_anim = i as u8;
+                        for (i, name, tip) in fx::SEND_ANIMS {
+                            if chip(ui, name, self.send_anim == i).on_hover_text(tip).clicked() {
+                                self.send_anim = i;
                                 let _ = db::kv_set(&self.db, "send_anim", &i.to_string());
                                 self.preview_fly = Some(Moment::now());
                             }
@@ -1051,7 +1051,9 @@ impl App {
         p.rect_filled(input, 20.0, CARD());
         p.text(input.left_center() + Vec2::new(16.0, 0.0), Align2::LEFT_CENTER, "Message", FontId::proportional(14.0), MUTED());
         let style = self.send_anim;
-        let secs = fx::fly_secs(style);
+        let text_at = input.left_center() + Vec2::new(16.0, -9.0);
+        let l = fx::Launch { from: fx::From::Text { text: "on my way!".into(), at: text_at, wrap: 200.0 }, ..fx::Launch::plain(btn) };
+        let secs = l.secs(style);
         let start = *self.preview_fly.get_or_insert_with(Moment::now);
         let el = start.elapsed().as_secs_f32();
         p.circle_filled(btn, 20.0, ACCENT());
@@ -1064,20 +1066,20 @@ impl App {
         if el > secs + 1.2 {
             self.preview_fly = Some(Moment::now());
         }
-        let t = (el / secs).min(1.0);
+        let t = el;
         let fill = BUBBLE_OUT();
         let draw_bubble = |p: &egui::Painter| {
             p.add(gradient_shape(&ctx, target, CornerRadius { nw: 16, ne: 4, sw: 16, se: 6 }, BUBBLE_OUT(), BUBBLE_OUT2()));
             p.text(target.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, "on my way!", FontId::proportional(14.0), TEXT());
             p.text(target.right_bottom() + Vec2::new(-10.0, -5.0), Align2::RIGHT_BOTTOM, "12:00", FontId::proportional(10.5), MUTED());
         };
-        if t >= 1.0 {
+        if t >= secs {
             draw_bubble(&p);
         } else if self.anim != AnimLevel::Off {
             let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("anim_preview_fx"));
             let fxp = ctx.layer_painter(layer).with_clip_rect(r);
-            fx::fly_extras(&fxp, style, t, btn, target, fill);
-            if let Some((xf, opacity)) = fx::fly_copy(style, t, btn, target) {
+            fx::fly_extras(&fxp, style, t, &l, target, target, fill);
+            if let Some((xf, opacity)) = fx::fly_copy(style, t, &l, target, target) {
                 let cl = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("anim_preview_copy"));
                 let mut cp = ctx.layer_painter(cl).with_clip_rect(xf.inverse() * r);
                 cp.set_opacity(opacity);

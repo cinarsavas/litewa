@@ -50,6 +50,12 @@ impl Recorder {
         self.started.elapsed()
     }
 
+    /// Stop, and give back what was recorded.
+    pub fn samples(self) -> Vec<i16> {
+        self.stop.store(true, Ordering::Relaxed);
+        std::mem::take(&mut *self.samples.lock())
+    }
+
     /// Stop and encode. Returns None for recordings under half a second.
     pub fn finish(self) -> Result<Option<VoiceNote>> {
         self.stop.store(true, Ordering::Relaxed);
@@ -62,9 +68,18 @@ impl Recorder {
     }
 }
 
-fn encode(pcm: &[i16]) -> Result<VoiceNote> {
-    let mut enc = OpusEncoder::new(RATE, 1, Application::Voip).map_err(|e| anyhow!("opus: {e}"))?;
-    enc.bitrate_bps = 24_000;
+pub fn encode(pcm: &[i16]) -> Result<VoiceNote> {
+    encode_as(pcm, Application::Voip, 24_000)
+}
+
+/// The same for music and effects (the sound of a sticker).
+pub fn encode_sound(pcm: &[i16]) -> Result<VoiceNote> {
+    encode_as(pcm, Application::Audio, 40_000)
+}
+
+fn encode_as(pcm: &[i16], what: Application, bitrate: i32) -> Result<VoiceNote> {
+    let mut enc = OpusEncoder::new(RATE, 1, what).map_err(|e| anyhow!("opus: {e}"))?;
+    enc.bitrate_bps = bitrate;
     let head = OpusHead::for_encoder(&enc, RATE as u32);
     let pre_skip = head.pre_skip as usize / 3; // 48 kHz ticks -> 16 kHz samples
     let mut out = Vec::new();
