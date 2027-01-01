@@ -11,7 +11,7 @@
 $ErrorActionPreference = "Stop"
 $User    = "cinarsavas"
 $Repo    = "litewa"
-$Version = "v0.12.0"
+$Version = "v0.12.1"
 $Exe     = Join-Path $PSScriptRoot "LiteWA.exe"
 
 if (-not (Test-Path $Exe)) { throw "LiteWA.exe not found next to publish.ps1" }

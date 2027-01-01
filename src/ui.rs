@@ -432,6 +432,8 @@ pub struct App {
     sticker_maker: Option<sticker_maker::StickerMaker>,
     /// a sticker in a chat whose sound is being fetched
     sound_wait: Option<String>,
+    /// when a press that began in the chat was last held
+    chat_held: Moment,
     sticker_player: Option<crate::player::SoundPlayer>,
     #[cfg(feature = "demo")]
     demo_reload: Option<Moment>,
@@ -834,6 +836,7 @@ impl App {
             attach_dialog_state: attach::AttachDialog::None,
             sticker_maker: None,
             sound_wait: None,
+            chat_held: Moment::past(),
             sticker_player: None,
             #[cfg(feature = "demo")]
             demo_reload: None,
@@ -2868,6 +2871,14 @@ impl App {
         let pad_top = motion::go(&ctx, egui::Id::unique("pad_top"), pad_top, Tuning::SNAP).0;
         self.scroller.pad = (pad_top, pad_bottom);
         let offset = self.scroller.begin(wheel);
+        // only your own hands move the list: the wheel, or a press that began in the chat (the
+        // scroll bar, a finger), which may coast on for a moment
+        if ctx.input(|i| i.pointer.any_down() && i.pointer.press_origin().is_some_and(|p| ui.max_rect().contains(p))) {
+            self.chat_held = Moment::now();
+        }
+        let held = self.chat_held.secs() < 3.0 && self.chat_held.secs() < self.chat_opened.secs();
+        let hands = wheel != 0.0 || held;
+        scroller::calm(ui, held);
         let area = egui::ScrollArea::vertical().id_salt(("msgs", &chat)).auto_shrink([false, false]).vertical_scroll_offset(offset);
         let bg_rect = if overlay { full } else { ui.available_rect_before_wrap() };
         self.chat_background(&ctx, &ui.painter().clone(), bg_rect, Some(&chat));
@@ -3090,7 +3101,7 @@ impl App {
         });
         ui.set_clip_rect(clip_before);
         // whatever changed its height, the message you're looking at stays where it is
-        if self.scroller.laid(&rows, out.content_size.y, out.inner_rect.height(), out.state.clamped_offset().y) {
+        if self.scroller.laid(&rows, out.content_size.y, out.inner_rect.height(), out.state.clamped_offset().y, hands) {
             ctx.request_discard("message list position");
         }
         if self.scroller.moving() || wheel != 0.0 {

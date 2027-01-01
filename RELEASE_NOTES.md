@@ -1,4 +1,8 @@
-# LiteWA 0.12.0
+# LiteWA 0.12.1
+
+- **Chats stay where they open.** Going back to a chat could send it racing up through its whole history by itself, sometimes to the very first message, sometimes back down again, loading everything on the way. Now only you move the list.
+
+New in 0.12.0:
 
 - **Plays nearly every video:** HEVC (H.265), AV1, VP9, VP8, MPEG and WMV, in MKV, WebM, AVI, MOV, TS and more, right in LiteWA. It uses the codecs Windows has, so the download stays the same size. If Windows is missing one, LiteWA names it and opens the video in your own player.
 - **Videos you send play on every phone.** What WhatsApp can't play is turned into H.264 and AAC first; MP4s that are fine already are sent untouched. If a video can't be converted it goes as a file.

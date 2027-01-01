@@ -41,6 +41,19 @@ impl Elastic {
     }
 }
 
+/// Keeps egui's own motion out of a list whose position we set. Its rubber band compares with the
+/// length the list had in the last frame: when a chat opens (we start far below everything to
+/// measure it) or older messages come in on top, it took that for a pull past the end and flung
+/// the list up, which loaded more messages, and so on up to the very first one.
+/// `fling`: a finger that lets go may still give it a push.
+pub(super) fn calm(ui: &mut egui::Ui, fling: bool) {
+    let k = &mut ui.spacing_mut().scroll.kinetic;
+    k.rubber_band = false;
+    if !fling {
+        k.decay_time = 0.0; // and forgets any speed left from before
+    }
+}
+
 /// How much of `wheel` (up: positive) goes past the ends of a list.
 fn past_end(offset: f32, max: f32, wheel: f32) -> f32 {
     let want = offset - wheel;
@@ -78,6 +91,7 @@ pub(super) fn elastic<R>(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt:
             ctx.request_repaint();
         }
     }
+    calm(ui, true);
     let out = show(area, ui);
     let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
     let s = S { e, offset: out.state.clamped_offset().y, max, rect: out.inner_rect, frame };
@@ -245,7 +259,8 @@ impl Scroller {
 
     /// After a pass: `rows` in order, the size of it all, and the offset egui ended up with (you
     /// may have scrolled). Returns true if the pass has to be done again before anyone sees it.
-    pub fn laid(&mut self, rows: &[Row], content: f32, view: f32, out: f32) -> bool {
+    /// `hands`: you are scrolling right now; otherwise nothing but us may move the list.
+    pub fn laid(&mut self, rows: &[Row], content: f32, view: f32, out: f32, hands: bool) -> bool {
         let shown = self.offset + self.over;
         let was_max = self.max;
         self.view = view;
@@ -253,7 +268,7 @@ impl Scroller {
         let drawn = self.offset;
         let you = out - shown.clamp(0.0, self.max);
         let measured = was_max < 1e6;
-        if you.abs() > 0.01 && measured {
+        if hands && you.abs() > 0.01 && measured {
             // you moved it yourself: that ends every glide. Heights may have changed in the
             // same moment, which must not show.
             let shift = match self.hold {
@@ -365,7 +380,7 @@ mod tests {
                 }
                 let max = (y - VIEW).max(0.0);
                 let out = (off - wheel).clamp(0.0, max);
-                let again = self.s.laid(&rows, y, VIEW, out);
+                let again = self.s.laid(&rows, y, VIEW, out, wheel != 0.0);
                 if !again {
                     return rows.iter().filter(|r| r.1 + r.2 > off && r.1 < off + VIEW).map(|r| (r.0, r.1 - off)).collect();
                 }
@@ -479,5 +494,143 @@ mod tests {
             c.frame(0.0);
         }
         assert!((c.y(1059).unwrap() - rest).abs() < 0.5);
+    }
+
+    /// The same, but in egui's own scroll area with its own ideas about motion.
+    struct Live {
+        ctx: egui::Context,
+        s: Scroller,
+        heights: Vec<f32>,
+        first: i64,
+        time: f64,
+        /// older pages that were asked for
+        pages: usize,
+        calm: bool,
+        mouse: egui::Pos2,
+    }
+
+    impl Live {
+        fn new(n: usize, calm: bool) -> Self {
+            motion::LEVEL.store(2, Ordering::Relaxed);
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 4.try_into().unwrap());
+            Self { ctx, s: Scroller { pad: (70.0, 70.0), ..Default::default() }, heights: (0..n).map(|i| 30.0 + ((i * 7919) % 11) as f32 * 25.0).collect(), first: 100_000, time: 1.0, pages: 0, calm, mouse: egui::pos2(-50.0, 300.0) }
+        }
+
+        fn open(&mut self, to: Option<(i64, Place)>) {
+            self.s.open(to);
+        }
+
+        /// One frame; returns (id, y on the screen) of what was shown.
+        fn frame(&mut self, wheel: f32) -> Vec<(i64, f32)> {
+            self.time += DT as f64;
+            let mut events = vec![egui::Event::PointerMoved(self.mouse)];
+            if wheel != 0.0 {
+                events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, wheel), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Trackpad, modifiers: Default::default() });
+            }
+            let raw = egui::RawInput { time: Some(self.time), predicted_dt: DT, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(500.0, VIEW))), events, ..Default::default() };
+            let (ctx, mut pass, mut shown, mut more) = (self.ctx.clone(), 0, vec![], false);
+            let (s, heights, first, calm) = (&mut self.s, &self.heights, self.first, self.calm);
+            let _ = ctx.run_ui(raw, |ui| {
+                let here = ui.max_rect();
+                let wheel = if ui.ctx().pointer_hover_pos().is_some_and(|p| here.contains(p)) { ui.input(|i| i.smooth_scroll_delta().y) } else { 0.0 };
+                let off = s.begin_by(wheel, if pass == 0 { DT } else { 0.0 });
+                pass += 1;
+                if calm {
+                    super::calm(ui, false);
+                }
+                let out = egui::ScrollArea::vertical().id_salt("list").auto_shrink([false, false]).vertical_scroll_offset(off).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut rows: Vec<Row> = vec![];
+                    let mut y = 0.0;
+                    for (i, h) in heights.iter().enumerate() {
+                        ui.allocate_space(Vec2::new(100.0, *h));
+                        rows.push((first + i as i64, y, *h));
+                        y += h;
+                    }
+                    rows
+                });
+                let (view, at) = (out.inner_rect.height(), out.state.clamped_offset().y);
+                if s.laid(&out.inner, out.content_size.y, view, at, wheel != 0.0 || !calm) {
+                    ui.ctx().request_discard("test");
+                }
+                shown = out.inner.iter().filter(|r| r.1 + r.2 > off && r.1 < off + view).map(|r| (r.0, r.1 - off)).collect();
+                more = !ui.ctx().will_discard() && s.wants_older();
+            });
+            if more && self.pages < 40 {
+                self.pages += 1;
+                let page: Vec<f32> = (0..60).map(|i| 40.0 + ((i * 31) % 7) as f32 * 30.0).collect();
+                self.heights.splice(0..0, page);
+                self.first -= 60;
+            }
+            shown
+        }
+    }
+
+    /// Opening a chat used to set off egui's rubber band, which ran up through the whole history.
+    fn opens_quietly(calm: bool) -> Result<(), String> {
+        for unread in [None, Some(5), Some(30)] {
+            let mut c = Live::new(80, calm);
+            // three chats one after the other, and the last one clicked again
+            for round in 0..4 {
+                let to = unread.map(|n| (c.first + c.heights.len() as i64 - n, Place::Top));
+                c.open(to);
+                let goal = to.map_or(c.first + c.heights.len() as i64 - 1, |t| t.0);
+                let mut at = None;
+                for f in 0..200 {
+                    let shown = c.frame(0.0);
+                    let Some(y) = shown.iter().find(|r| r.0 == goal).map(|r| r.1) else { return Err(format!("unread {unread:?}, round {round}, frame {f}: the list ran away, {} pages loaded", c.pages)) };
+                    if f > 2 && (y - *at.get_or_insert(y)).abs() > 0.6 {
+                        return Err(format!("unread {unread:?}, round {round}, frame {f}: moved by {}", y - at.unwrap()));
+                    }
+                }
+                if c.pages > 0 {
+                    return Err(format!("{} pages loaded by themselves", c.pages));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_chat_stays_where_it_opens() {
+        opens_quietly(true).unwrap();
+        // (this is the bug as it was; if egui ever stops doing it, `calm` may go)
+        println!("without calm: {:?}", opens_quietly(false));
+    }
+
+    #[test]
+    fn older_messages_dont_throw_you() {
+        let mut c = Live::new(80, true);
+        c.open(None);
+        for _ in 0..20 {
+            c.frame(0.0);
+        }
+        c.mouse = egui::pos2(250.0, 300.0);
+        let mut before = c.frame(0.0);
+        let mut still = 0;
+        for f in 0..1500 {
+            let wheel = if f % 300 < 220 { 25.0 } else { 0.0 };
+            let now = c.frame(wheel);
+            let d: Vec<f32> = now.iter().filter_map(|(id, y)| before.iter().find(|b| b.0 == *id).map(|b| y - b.1)).collect();
+            assert!(!d.is_empty(), "frame {f}: everything changed at once");
+            for d in &d {
+                assert!((-0.6..=60.0).contains(d), "frame {f}: moved by {d}");
+            }
+            // let go of the wheel: nothing moves by itself
+            if f % 300 > 260 {
+                still += 1;
+                assert!(d.iter().all(|d| d.abs() < 0.6), "frame {f}: moves by itself, {d:?}");
+            }
+            before = now;
+        }
+        assert!(still > 100 && c.pages >= 2, "{} pages", c.pages);
+        assert!(c.pages < 40, "ran through the whole history");
+        // and back down to the newest one
+        for _ in 0..3000 {
+            c.frame(-60.0);
+        }
+        c.frame(0.0);
+        assert!(c.s.at_bottom());
     }
 }
